@@ -20,6 +20,19 @@ type relayResult struct {
 	err error
 }
 
+type relayWriter struct {
+	dst     net.Conn
+	onWrite func(int)
+}
+
+func (w relayWriter) Write(data []byte) (int, error) {
+	n, err := w.dst.Write(data)
+	if n > 0 && w.onWrite != nil {
+		w.onWrite(n)
+	}
+	return n, err
+}
+
 type connectionPair struct {
 	mu        sync.Mutex
 	left      net.Conn
@@ -72,6 +85,10 @@ func Relay(ctx context.Context, left, right net.Conn, bufferSize int) error {
 }
 
 func relayPair(ctx context.Context, pair *connectionPair, right net.Conn, bufferSize int) error {
+	return relayPairWithActivity(ctx, pair, right, bufferSize, nil)
+}
+
+func relayPairWithActivity(ctx context.Context, pair *connectionPair, right net.Conn, bufferSize int, onActivity func(upload, download uint64)) error {
 	if bufferSize <= 0 {
 		bufferSize = DefaultCopyBufferSize
 	}
@@ -80,13 +97,23 @@ func relayPair(ctx context.Context, pair *connectionPair, right net.Conn, buffer
 	left := pair.left
 
 	results := make(chan relayResult, 2)
-	copyDirection := func(dst, src net.Conn) {
+	copyDirection := func(dst, src net.Conn, upload bool) {
 		buffer := make([]byte, bufferSize)
-		_, err := io.CopyBuffer(dst, src, buffer)
+		writer := relayWriter{dst: dst, onWrite: func(n int) {
+			if onActivity == nil {
+				return
+			}
+			if upload {
+				onActivity(uint64(n), 0)
+			} else {
+				onActivity(0, uint64(n))
+			}
+		}}
+		_, err := io.CopyBuffer(writer, src, buffer)
 		results <- relayResult{dst: dst, err: err}
 	}
-	go copyDirection(right, left)
-	go copyDirection(left, right)
+	go copyDirection(right, left, true)
+	go copyDirection(left, right, false)
 
 	cancelDone := make(chan struct{})
 	go func() {

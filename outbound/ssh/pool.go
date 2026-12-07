@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"vpn_client/routing"
 )
@@ -84,8 +85,8 @@ func New(config Config) (*Pool, error) {
 	if config.ConnectTimeout <= 0 {
 		config.ConnectTimeout = 10 * time.Second
 	}
-	if config.AuthMethod != "password" && config.AuthMethod != "private_key" {
-		return nil, errors.New("SSH authentication method must be password or private_key")
+	if config.AuthMethod != "password" && config.AuthMethod != "private_key" && config.AuthMethod != "private_key_file" && config.AuthMethod != "agent" {
+		return nil, errors.New("SSH authentication method must be password, private_key, private_key_file, or agent")
 	}
 	if config.AuthMethod == "password" && config.Password == "" {
 		return nil, errors.New("SSH password is required")
@@ -114,15 +115,76 @@ func (p *Pool) hostKeyCallback() (ssh.HostKeyCallback, error) {
 	return callback, nil
 }
 
-func (p *Pool) auth() ([]ssh.AuthMethod, error) {
+func (p *Pool) auth() ([]ssh.AuthMethod, func(), error) {
 	if p.cfg.AuthMethod == "password" {
-		return []ssh.AuthMethod{ssh.Password(p.cfg.Password)}, nil
+		return []ssh.AuthMethod{ssh.Password(p.cfg.Password)}, func() {}, nil
 	}
-	signer, err := ssh.ParsePrivateKey([]byte(p.cfg.PrivateKey))
+	if p.cfg.AuthMethod == "agent" {
+		conn, err := dialAgent()
+		if err != nil {
+			return nil, nil, err
+		}
+		client := agent.NewClient(conn)
+		return []ssh.AuthMethod{ssh.PublicKeysCallback(client.Signers)}, func() { _ = conn.Close() }, nil
+	}
+	if p.cfg.AuthMethod == "private_key_file" && strings.TrimSpace(p.cfg.PrivateKey) == "" {
+		return defaultPrivateKeyAuth()
+	}
+	signer, err := parsePrivateKey(p.cfg.PrivateKey)
 	if err != nil {
+		return nil, nil, err
+	}
+	return []ssh.AuthMethod{ssh.PublicKeys(signer)}, func() {}, nil
+}
+
+func parsePrivateKey(raw string) (ssh.Signer, error) {
+	privateKey := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "\uFEFF"))
+	if strings.HasPrefix(privateKey, "PuTTY-User-Key-File-") {
+		return nil, errors.New("PuTTY .ppk keys are not supported; convert the key to OpenSSH format with PuTTYgen and select the converted private key")
+	}
+	if strings.HasPrefix(privateKey, "ssh-") || strings.HasPrefix(privateKey, "ecdsa-") || strings.HasPrefix(privateKey, "sk-") {
+		return nil, errors.New("an SSH public key was provided; select the matching private key file or paste its private key contents")
+	}
+	signer, err := ssh.ParsePrivateKey([]byte(privateKey))
+	if err != nil {
+		if strings.Contains(err.Error(), "no key found") {
+			return nil, errors.New("parse SSH private key: no OpenSSH or PEM private key block found; check that the complete private key, including its BEGIN/END lines, was selected")
+		}
 		return nil, fmt.Errorf("parse SSH private key: %w", err)
 	}
-	return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+	return signer, nil
+}
+
+func defaultPrivateKeyAuth() ([]ssh.AuthMethod, func(), error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil, fmt.Errorf("locate default SSH private keys: %w", err)
+	}
+	var methods []ssh.AuthMethod
+	var failures []error
+	for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
+		path := filepath.Join(home, ".ssh", name)
+		contents, readErr := os.ReadFile(path)
+		if readErr != nil {
+			if !errors.Is(readErr, os.ErrNotExist) {
+				failures = append(failures, fmt.Errorf("read %s: %w", path, readErr))
+			}
+			continue
+		}
+		signer, parseErr := parsePrivateKey(string(contents))
+		if parseErr != nil {
+			failures = append(failures, fmt.Errorf("load %s: %w", path, parseErr))
+			continue
+		}
+		methods = append(methods, ssh.PublicKeys(signer))
+	}
+	if len(methods) == 0 {
+		if len(failures) > 0 {
+			return nil, nil, fmt.Errorf("no usable default SSH private key found in ~/.ssh (checked id_ed25519, id_ecdsa, id_rsa): %w", errors.Join(failures...))
+		}
+		return nil, nil, errors.New("no default SSH private key found; add ~/.ssh/id_ed25519, ~/.ssh/id_ecdsa, or ~/.ssh/id_rsa, or choose a key file")
+	}
+	return methods, func() {}, nil
 }
 
 func (p *Pool) dialClient(ctx context.Context) (*slot, error) {
@@ -130,10 +192,11 @@ func (p *Pool) dialClient(ctx context.Context) (*slot, error) {
 	if err != nil {
 		return nil, err
 	}
-	auth, err := p.auth()
+	auth, closeAgent, err := p.auth()
 	if err != nil {
 		return nil, err
 	}
+	defer closeAgent()
 	addr := net.JoinHostPort(p.cfg.Host, fmt.Sprint(p.cfg.Port))
 	dialer := net.Dialer{Timeout: p.cfg.ConnectTimeout}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
@@ -225,24 +288,45 @@ func (p *Pool) checkAndRefill(ctx context.Context) {
 	p.mu.Lock()
 	slots := append([]*slot(nil), p.slots...)
 	p.mu.Unlock()
+	type probeResult struct {
+		s   *slot
+		err error
+	}
+	results := make(chan probeResult, len(slots))
+	pending := make(map[*slot]struct{}, len(slots))
 	for _, s := range slots {
 		if !s.healthy.Load() {
 			continue
 		}
-		result := make(chan error, 1)
-		go func() { _, _, err := s.client.SendRequest(keepaliveRequest, true, nil); result <- err }()
-		timer := time.NewTimer(p.cfg.HealthCheckInterval / 2)
-		select {
-		case err := <-result:
-			timer.Stop()
-			if err != nil {
-				p.markDead(s)
+		pending[s] = struct{}{}
+		go func(s *slot) {
+			_, _, err := s.client.SendRequest(keepaliveRequest, true, nil)
+			results <- probeResult{s: s, err: err}
+		}(s)
+	}
+	if len(pending) > 0 {
+		// Probe all transports against one shared deadline. A serial timeout per
+		// slot could leave a hung primary active while the other slots are checked.
+		timer := time.NewTimer(p.cfg.HealthCheckInterval)
+		defer timer.Stop()
+		for len(pending) > 0 {
+			select {
+			case result := <-results:
+				if _, waiting := pending[result.s]; !waiting {
+					continue
+				}
+				delete(pending, result.s)
+				if result.err != nil {
+					p.markDead(result.s)
+				}
+			case <-timer.C:
+				for s := range pending {
+					p.markDead(s)
+				}
+				pending = nil
+			case <-ctx.Done():
+				return
 			}
-		case <-timer.C:
-			p.markDead(s)
-		case <-ctx.Done():
-			timer.Stop()
-			return
 		}
 	}
 	for p.Status().Connected < p.cfg.ConcurrentConnections {
@@ -267,51 +351,92 @@ func (p *Pool) markDead(s *slot) {
 }
 
 func (p *Pool) Dial(ctx context.Context, request routing.DialRequest) (net.Conn, error) {
+	if ctx == nil {
+		return nil, errors.New("SSH dial context is required")
+	}
 	if request.Destination.Network != "tcp" || request.Destination.Host == "" || request.Destination.Port == 0 {
 		return nil, errors.New("SSH outbound supports valid TCP destinations only")
 	}
 	addr := net.JoinHostPort(request.Destination.Host, fmt.Sprint(request.Destination.Port))
-	for attempt := 0; attempt < p.cfg.ConcurrentConnections; attempt++ {
+	// Keep the first healthy slot as the active transport. The remaining slots
+	// stay idle as standbys and are selected only after the active slot becomes
+	// unhealthy. A destination-specific channel-open error must not trigger a
+	// switch or mark an otherwise healthy SSH transport dead.
+	var dialErrors []error
+	for {
 		p.mu.Lock()
-		var best *slot
+		var active *slot
 		for _, s := range p.slots {
-			if s.healthy.Load() && (best == nil || s.active.Load() < best.active.Load()) {
-				best = s
+			if s.healthy.Load() {
+				active = s
+				break
 			}
 		}
-		if best != nil {
-			best.active.Add(1)
+		if active != nil {
+			active.active.Add(1)
 		}
 		p.mu.Unlock()
-		if best == nil {
-			return nil, errors.New("no healthy SSH connection is available")
+		if active == nil {
+			break
 		}
 		result := make(chan struct {
 			conn net.Conn
 			err  error
-		}, 1)
+		})
 		go func() {
-			c, e := best.client.Dial("tcp", addr)
-			result <- struct {
+			c, e := active.client.Dial("tcp", addr)
+			// A completed open after cancellation or transport shutdown has no
+			// caller left to own it, so close it here instead of leaking a channel.
+			if e == nil && (!active.healthy.Load() || ctx.Err() != nil) {
+				_ = c.Close()
+				c = nil
+				if ctx.Err() != nil {
+					e = ctx.Err()
+				} else {
+					e = errors.New("SSH connection closed while opening destination")
+				}
+			}
+			response := struct {
 				conn net.Conn
 				err  error
 			}{c, e}
+			select {
+			case result <- response:
+			case <-ctx.Done():
+				if response.conn != nil {
+					_ = response.conn.Close()
+				}
+			}
 		}()
 		select {
 		case r := <-result:
-			if r.err == nil {
-				return &trackedConn{Conn: r.conn, release: func() { best.active.Add(-1) }}, nil
+			if ctx.Err() != nil {
+				if r.conn != nil {
+					_ = r.conn.Close()
+				}
+				active.active.Add(-1)
+				return nil, ctx.Err()
 			}
-			best.active.Add(-1)
-			p.markDead(best)
-		case <-best.dead:
-			best.active.Add(-1)
+			if r.err == nil {
+				return &trackedConn{Conn: r.conn, release: func() { active.active.Add(-1) }}, nil
+			}
+			active.active.Add(-1)
+			if active.healthy.Load() {
+				return nil, fmt.Errorf("SSH transport %q failed to open %s: %w", p.cfg.ID, addr, r.err)
+			}
+			dialErrors = append(dialErrors, fmt.Errorf("SSH transport %q became unhealthy: %w", p.cfg.ID, r.err))
+		case <-active.dead:
+			active.active.Add(-1)
+			dialErrors = append(dialErrors, errors.New("SSH transport became unavailable while opening destination"))
 		case <-ctx.Done():
-			best.active.Add(-1)
+			active.active.Add(-1)
 			return nil, ctx.Err()
 		}
 	}
-	return nil, errors.New("all SSH connections failed to open the destination")
+	if len(dialErrors) > 0 {
+		return nil, fmt.Errorf("all available SSH connections failed to open %s: %w", addr, errors.Join(dialErrors...))
+	}
+	return nil, errors.New("no healthy SSH connection is available")
 }
 
 type trackedConn struct {

@@ -1,8 +1,20 @@
 version: '3'
 
 tasks:
+  icons:
+    summary: Regenerate native application icons from the tray icon
+    cmds:
+      - wails3 generate icons --input build/appicon.png --windowsfilename build/windows/icon.ico --macfilename build/darwin/icons.icns
+      - wails3 generate syso --manifest build/windows/app.manifest --icon build/windows/icon.ico --out rsrc_windows_amd64.syso --arch amd64
+      - wails3 generate syso --manifest build/windows/app.manifest --icon build/windows/icon.ico --out rsrc_windows_arm64.syso --arch arm64
+
   build:
-    summary: Build the VPN Client desktop application
+    summary: Build a smaller release executable without debug symbols
+    cmds:
+      - go build -trimpath -buildvcs=false {{if eq OS "windows"}}-ldflags="-s -w -H=windowsgui"{{else}}-ldflags="-s -w"{{end}} -o vpn_client{{if eq OS "windows"}}.exe{{end}} .
+
+  build:debug:
+    summary: Build the VPN Client with debug symbols for local troubleshooting
     cmds:
       - go build {{if eq OS "windows"}}-ldflags="-H=windowsgui"{{end}} -o vpn_client{{if eq OS "windows"}}.exe{{end}} .
 

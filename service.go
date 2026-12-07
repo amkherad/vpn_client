@@ -14,6 +14,7 @@ import (
 	"vpn_client/proxy/systemproxy"
 	"vpn_client/routing"
 	"vpn_client/routing/direct"
+	"vpn_client/trafficprocess"
 )
 
 // UIService exposes the tunnel lifecycle to the Wails frontend.
@@ -28,6 +29,8 @@ type UIService struct {
 	proxyInboundID  string
 	sshMu           sync.Mutex
 	sshPools        map[string]*sshoutbound.Pool
+	processMu       sync.Mutex
+	processCache    map[string]trafficprocess.Info
 }
 
 type SSHOutboundRequest struct {
@@ -48,14 +51,19 @@ type SystemProxyStatus struct {
 }
 
 func NewUIService(app *App, logbuf *LogBuffer, logger *slog.Logger) *UIService {
-	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool)}
+	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool), processCache: make(map[string]trafficprocess.Info)}
 }
 
 func (s *UIService) StartSSHOutbound(request SSHOutboundRequest) (sshoutbound.Status, error) {
 	s.sshMu.Lock()
 	defer s.sshMu.Unlock()
 	if existing := s.sshPools[strings.TrimSpace(request.ID)]; existing != nil {
-		return existing.Status(), errors.New("SSH outbound is already connected")
+		status := existing.Status()
+		if status.Connected > 0 {
+			s.logger.Info("reusing connected SSH outbound", "outbound_id", existing.ID(), "healthy_connections", status.Connected, "desired_connections", status.Desired)
+			return status, nil
+		}
+		return status, errors.New("SSH outbound is already running but has no healthy connections")
 	}
 	interval := time.Duration(request.HealthCheckIntervalMillis) * time.Millisecond
 	pool, err := sshoutbound.New(sshoutbound.Config{ID: request.ID, Host: request.Host, Port: request.Port, Username: request.Username, AuthMethod: request.AuthMethod, Password: request.Password, PrivateKey: request.PrivateKey, ConcurrentConnections: request.ConcurrentConnections, HealthCheckInterval: interval})
@@ -115,6 +123,16 @@ func (s *UIService) SetHTTPInbound(config proxy.HTTPInboundConfig, enabled bool)
 	}
 	status, err := s.runtime.Set(context.Background(), config, enabled)
 	if err != nil {
+		action := "start"
+		if !enabled {
+			action = "stop"
+		}
+		s.logger.Error("HTTP proxy inbound "+action+" failed",
+			"inbound_id", strings.TrimSpace(config.ID),
+			"address", strings.TrimSpace(config.Address),
+			"port", config.Port,
+			"error", err,
+		)
 		return status, err
 	}
 	if enabled && s.proxyInboundID == strings.TrimSpace(config.ID) {
@@ -175,8 +193,59 @@ func (s *UIService) GetTrafficConnections() []routing.ConnectionSnapshot {
 	return s.runtime.Traffic()
 }
 
+// GetTrafficProcessInfo resolves and caches the local process owning the client
+// side of a monitored inbound connection. The OS socket table is queried only
+// when the frontend requests process details for that connection.
+func (s *UIService) GetTrafficProcessInfo(connectionID string) (trafficprocess.Info, error) {
+	items := s.runtime.Traffic()
+	var connection *routing.ConnectionSnapshot
+	for _, item := range items {
+		if item.ID == connectionID {
+			copy := item
+			connection = &copy
+			break
+		}
+	}
+	if connection == nil {
+		return trafficprocess.Info{}, errors.New("traffic connection is no longer available")
+	}
+	cacheKey := connection.ID + "\x00" + connection.Source + "\x00" + connection.Local
+	s.processMu.Lock()
+	defer s.processMu.Unlock()
+	liveIDs := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		liveIDs[item.ID] = struct{}{}
+	}
+	for key := range s.processCache {
+		id := strings.SplitN(key, "\x00", 2)[0]
+		if _, live := liveIDs[id]; !live {
+			delete(s.processCache, key)
+		}
+	}
+	if cached, ok := s.processCache[cacheKey]; ok {
+		return cached, nil
+	}
+	info, err := trafficprocess.Lookup(context.Background(), connection.Source, connection.Local)
+	if err != nil {
+		s.logger.Debug("traffic process lookup failed", "connection_id", connection.ID, "error", err)
+		return info, err
+	}
+	s.processCache[cacheKey] = info
+	return info, nil
+}
+
 func (s *UIService) GetTrafficSettings() proxy.TrafficSettings {
 	return s.runtime.TrafficSettings()
+}
+
+func (s *UIService) GetTrafficMetrics() proxy.TrafficMetrics {
+	return s.runtime.TrafficMetrics()
+}
+
+func (s *UIService) ResetTrafficMetrics() proxy.TrafficMetrics {
+	metrics := s.runtime.ResetTrafficMetrics()
+	s.logger.Info("overall traffic totals reset")
+	return metrics
 }
 
 func (s *UIService) SetTrafficCapacity(capacity int) proxy.TrafficSettings {
@@ -239,12 +308,23 @@ func (s *UIService) SetLogCapacity(capacity int) LogSettings {
 func (s *UIService) LogUIEvent(event string) {
 	messages := map[string]string{
 		"inbound_created":           "inbound configuration created",
+		"inbound_updated":           "inbound configuration updated",
 		"inbound_deleted":           "inbound configuration deleted",
 		"inbound_enabled":           "inbound configuration enabled",
 		"inbound_disabled":          "inbound configuration disabled",
 		"inbound_route_changed":     "inbound route selection changed",
 		"outbound_created":          "outbound configuration created",
+		"outbound_updated":          "outbound configuration updated",
 		"outbound_deleted":          "outbound configuration deleted",
+		"route_created":             "route configuration created",
+		"route_deleted":             "route configuration deleted",
+		"route_enabled":             "route configuration enabled",
+		"route_disabled":            "route configuration disabled",
+		"dns_server_created":        "DNS server configuration created",
+		"dns_server_updated":        "DNS server configuration updated",
+		"dns_server_deleted":        "DNS server configuration deleted",
+		"dns_server_enabled":        "DNS server configuration enabled",
+		"dns_server_disabled":       "DNS server configuration disabled",
 		"system_proxy_set":          "system proxy assigned to inbound",
 		"system_proxy_restored":     "original system proxy restored",
 		"inbound_proxy_copied":      "inbound proxy endpoint copied to clipboard",

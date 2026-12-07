@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -147,6 +148,15 @@ func (h *ringLogHandler) Handle(_ context.Context, record slog.Record) error {
 		return true
 	})
 	message := record.Message
+	var fields []string
+	appendLogFields(h.attrs, &fields)
+	record.Attrs(func(attr slog.Attr) bool {
+		appendLogField(attr, &fields)
+		return true
+	})
+	if len(fields) > 0 {
+		message += " · " + strings.Join(fields, " ")
+	}
 	if runes := []rune(message); len(runes) > MaxLogMessageRunes {
 		message = string(runes[:MaxLogMessageRunes]) + "..."
 	}
@@ -157,6 +167,26 @@ func (h *ringLogHandler) Handle(_ context.Context, record slog.Record) error {
 		Message:   message,
 	})
 	return nil
+}
+
+func appendLogFields(attrs []slog.Attr, fields *[]string) {
+	for _, attr := range attrs {
+		appendLogField(attr, fields)
+	}
+}
+
+func appendLogField(attr slog.Attr, fields *[]string) {
+	attr.Value = attr.Value.Resolve()
+	if attr.Value.Kind() == slog.KindGroup {
+		appendLogFields(attr.Value.Group(), fields)
+		return
+	}
+	key := strings.ToLower(attr.Key)
+	if key == "component" || strings.Contains(key, "password") || strings.Contains(key, "private_key") || strings.Contains(key, "secret") || strings.Contains(key, "token") {
+		return
+	}
+	value := attr.Value.Any()
+	*fields = append(*fields, fmt.Sprintf("%s=%q", attr.Key, fmt.Sprint(value)))
 }
 
 func (h *ringLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

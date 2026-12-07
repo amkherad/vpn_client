@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <title>VPN lock and network icon</title>
+  <desc>A modern blue security lock connected to a network of glowing circuit traces and nodes.</desc>
+  <defs>
+    <linearGradient id="bg" x1="72" y1="42" x2="448" y2="478" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#102D66"/>
+      <stop offset="1" stop-color="#07152F"/>
+    </linearGradient>
+    <linearGradient id="lockBody" x1="174" y1="220" x2="348" y2="426" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#35D8FF"/>
+      <stop offset=".48" stop-color="#168BFF"/>
+      <stop offset="1" stop-color="#2453D8"/>
+    </linearGradient>
+    <linearGradient id="shackle" x1="192" y1="112" x2="321" y2="270" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E5FAFF"/>
+      <stop offset="1" stop-color="#54CFFF"/>
+    </linearGradient>
+    <linearGradient id="trace" x1="64" y1="120" x2="446" y2="396" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#45E5FF"/>
+      <stop offset="1" stop-color="#3985FF"/>
+    </linearGradient>
+    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="10" result="blur"/>
+      <feOffset dy="9" result="offset"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".32"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- App tile -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="17" y="17" width="478" height="478" rx="111" stroke="#6DBBFF" stroke-opacity=".18" stroke-width="2"/>
+
+  <!-- Network wiring: intentionally abstract, not a globe or web -->
+  <g stroke="url(#trace)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" opacity=".96">
+    <path d="M65 177H117L151 211H181"/>
+    <path d="M72 331H120L151 300H177"/>
+    <path d="M447 177H395L361 211H333"/>
+    <path d="M440 331H392L361 300H335"/>
+    <path d="M256 64V101L229 128"/>
+    <path d="M256 448V411L283 384"/>
+    <path d="M111 111L145 145" opacity=".55"/>
+    <path d="M401 111L367 145" opacity=".55"/>
+  </g>
+  <g fill="#DDFBFF" stroke="#43D9FF" stroke-width="5" filter="url(#glow)">
+    <circle cx="65" cy="177" r="10"/>
+    <circle cx="72" cy="331" r="10"/>
+    <circle cx="447" cy="177" r="10"/>
+    <circle cx="440" cy="331" r="10"/>
+    <circle cx="256" cy="64" r="10"/>
+    <circle cx="256" cy="448" r="10"/>
+  </g>
+  <g fill="#258BFF" opacity=".9">
+    <circle cx="117" cy="177" r="5"/><circle cx="120" cy="331" r="5"/>
+    <circle cx="395" cy="177" r="5"/><circle cx="392" cy="331" r="5"/>
+  </g>
+
+  <!-- Lock shackle -->
+  <g filter="url(#shadow)">
+    <path d="M181 235V190C181 148.579 214.579 115 256 115C297.421 115 331 148.579 331 190V235" stroke="#06142E" stroke-width="34" stroke-linecap="round"/>
+    <path d="M181 235V190C181 148.579 214.579 115 256 115C297.421 115 331 148.579 331 190V235" stroke="url(#shackle)" stroke-width="25" stroke-linecap="round"/>
+
+    <!-- Lock body -->
+    <rect x="143" y="216" width="226" height="210" rx="42" fill="#071B43"/>
+    <rect x="148" y="211" width="216" height="210" rx="38" fill="url(#lockBody)" stroke="#A8F0FF" stroke-opacity=".8" stroke-width="4"/>
+    <path d="M169 229C169 221.268 175.268 215 183 215H329C336.732 215 343 221.268 343 229V246H169V229Z" fill="#FFFFFF" fill-opacity=".13"/>
+    <path d="M256 215V421" stroke="#D8F8FF" stroke-opacity=".22" stroke-width="2"/>
+
+    <!-- Keyhole -->
+    <circle cx="256" cy="292" r="25" fill="#08265C"/>
+    <path d="M244 309H268L264 354H248L244 309Z" fill="#08265C"/>
+    <circle cx="256" cy="292" r="10" fill="#BDF7FF"/>
+    <path d="M256 300V337" stroke="#BDF7FF" stroke-width="7" stroke-linecap="round"/>
+  </g>
+
+  <!-- Small connected endpoints on the circuit -->
+  <g fill="#7CEBFF" stroke="#0D4A9A" stroke-width="4">
+    <circle cx="151" cy="211" r="8"/><circle cx="151" cy="300" r="8"/>
+    <circle cx="361" cy="211" r="8"/><circle cx="361" cy="300" r="8"/>
+  </g>
+</svg>

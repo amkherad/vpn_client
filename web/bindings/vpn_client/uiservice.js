@@ -92,6 +92,21 @@ export function GetTrafficConnections() {
 }
 
 /**
+ * @returns {$CancellablePromise<proxy$0.TrafficMetrics>}
+ */
+export function GetTrafficMetrics() {
+    return $Call.ByID(3441826899);
+}
+
+/**
+ * @param {string} connectionID
+ * @returns {$CancellablePromise<{pid: number, name: string}>}
+ */
+export function GetTrafficProcessInfo(connectionID) {
+    return $Call.ByID(1186317679, connectionID);
+}
+
+/**
  * @returns {$CancellablePromise<proxy$0.TrafficSettings>}
  */
 export function GetTrafficSettings() {
@@ -113,6 +128,13 @@ export function LogUIEvent(event) {
  */
 export function RestoreSystemProxy() {
     return $Call.ByID(1022084526);
+}
+
+/**
+ * @returns {$CancellablePromise<proxy$0.TrafficMetrics>}
+ */
+export function ResetTrafficMetrics() {
+    return $Call.ByID(1072515160);
 }
 
 /**

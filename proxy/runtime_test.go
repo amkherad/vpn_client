@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 )
@@ -77,12 +76,33 @@ func TestInboundRuntimeUsesDefaultRouteForHTTPConnect(t *testing.T) {
 	}
 }
 
-func TestInboundRuntimeRejectsUnavailableSSHRoute(t *testing.T) {
+func TestInboundRuntimeStartsSSHRouteAndRejectsUntilOutboundIsRegistered(t *testing.T) {
 	runtime := NewInboundRuntime(nil)
 	defer runtime.Close()
-	_, err := runtime.Set(context.Background(), HTTPInboundConfig{ID: "in-1", Address: "127.0.0.1", Port: 8080, Route: "ssh-config"}, true)
-	if err == nil || !strings.Contains(err.Error(), "DefaultRoute") {
-		t.Fatalf("error = %v", err)
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := runtime.Set(context.Background(), HTTPInboundConfig{ID: "in-1", Address: "127.0.0.1", Port: port, Route: "ssh-config"}, true)
+	if err != nil {
+		t.Fatalf("listener should start with a configured route ID: %v", err)
+	}
+	conn, err := net.DialTimeout("tcp", status.Address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, err = io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("CONNECT status = %s", response.Status)
 	}
 }
 

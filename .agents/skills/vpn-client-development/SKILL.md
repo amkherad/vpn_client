@@ -27,6 +27,7 @@ Use this project guidance when extending the VPN client.
 - Traffic snapshots expose a normalized destination-host identifier for stream proxy sessions. The monitor groups by traffic type and identifier; its configurable session-history count is independent of the router's relay copy-buffer size.
 - HTTP proxy lifecycle code is in `proxy/`; platform system-proxy adapters are in `proxy/systemproxy/`.
 - The transport-neutral stream routing core lives in `routing/`; it must not import HTTP, SSH, Wails, or packet VPN implementations.
+- Layer-3 TUN traffic uses `routing/packet` and `inbound/tun`; never wrap raw IP packets in `net.Conn`. SSH port forwarding is stream-only and is not a packet outbound.
 
 ## Near-term implementation order
 

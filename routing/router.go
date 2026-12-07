@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	ErrInvalidConfig   = errors.New("invalid router configuration")
-	ErrAlreadyShutdown = errors.New("router has been shut down")
+	ErrInvalidConfig            = errors.New("invalid router configuration")
+	ErrAlreadyShutdown          = errors.New("router has been shut down")
+	ErrGracefulShutdownDeadline = errors.New("router graceful shutdown deadline reached")
 )
 
 const (
@@ -72,12 +73,13 @@ type Router struct {
 }
 
 type session struct {
-	id       uint64
-	ctx      context.Context
-	cancel   context.CancelFunc
-	stopFrom context.CancelFunc
-	conns    *connectionPair
-	snapshot ConnectionSnapshot
+	id         uint64
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopFrom   context.CancelFunc
+	conns      *connectionPair
+	snapshotMu sync.Mutex
+	snapshot   ConnectionSnapshot
 }
 
 func NewRouter(config RouterConfig, logger *slog.Logger) (*Router, error) {
@@ -217,7 +219,7 @@ func (r *Router) Start(ctx context.Context) error {
 		r.mu.Lock()
 		r.accepting = false
 		r.mu.Unlock()
-		r.logger.Error("inbound startup failed", "inbound_id", r.cfg.Inbound.ID(), "error", err)
+		r.logger.Error("inbound startup failed: "+err.Error(), "inbound_id", r.cfg.Inbound.ID(), "error", err)
 		_ = r.closeInboundPlugin()
 		r.failStart(started)
 		return fmt.Errorf("start inbound %q: %w", r.cfg.Inbound.ID(), err)
@@ -317,7 +319,7 @@ func (r *Router) Shutdown(ctx context.Context) error {
 		// normal net.Conn operations. A plugin must honor Close and context contracts.
 		<-idle
 		if !errors.Is(deadlineCtx.Err(), context.Canceled) || ctx.Err() != nil {
-			shutdownErrors = append(shutdownErrors, fmt.Errorf("graceful shutdown deadline: %w", deadlineCtx.Err()))
+			shutdownErrors = append(shutdownErrors, fmt.Errorf("%w: %w", ErrGracefulShutdownDeadline, deadlineCtx.Err()))
 		}
 	}
 	cancelDeadline()
@@ -419,14 +421,26 @@ func (r *Router) registerSession(parent context.Context, inbound InboundConnecti
 
 func (r *Router) observe(current *session) {
 	if r.cfg.OnConnection != nil {
+		current.snapshotMu.Lock()
 		r.cfg.OnConnection(current.snapshot)
+		current.snapshotMu.Unlock()
 	}
 }
 
 func (r *Router) updateConnection(current *session, update func(*ConnectionSnapshot)) {
+	current.snapshotMu.Lock()
 	update(&current.snapshot)
 	current.snapshot.UpdatedAt = time.Now()
-	r.observe(current)
+	if r.cfg.OnConnection != nil {
+		r.cfg.OnConnection(current.snapshot)
+	}
+	current.snapshotMu.Unlock()
+}
+
+func (current *session) connectionState() string {
+	current.snapshotMu.Lock()
+	defer current.snapshotMu.Unlock()
+	return current.snapshot.State
 }
 
 func (r *Router) runSession(current *session, inbound InboundConnection) {
@@ -436,7 +450,7 @@ func (r *Router) runSession(current *session, inbound InboundConnection) {
 		}
 		current.stopFrom()
 		current.conns.Close()
-		if current.snapshot.State != "failed" {
+		if current.connectionState() != "failed" {
 			r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "closed" })
 		}
 		r.mu.Lock()
@@ -511,7 +525,12 @@ func (r *Router) runSession(current *session, inbound InboundConnection) {
 		r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "failed"; s.Error = err.Error() })
 		return
 	}
-	if err := relayPair(current.ctx, current.conns, remote, r.cfg.CopyBufferSize); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
+	if err := relayPairWithActivity(current.ctx, current.conns, remote, r.cfg.CopyBufferSize, func(upload, download uint64) {
+		r.updateConnection(current, func(snapshot *ConnectionSnapshot) {
+			snapshot.UploadBytes += upload
+			snapshot.DownloadBytes += download
+		})
+	}); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
 		r.logger.Warn("stream relay ended with error", "session_id", current.id, "error", err)
 		r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "failed"; s.Error = err.Error() })
 	}

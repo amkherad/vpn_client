@@ -16,6 +16,8 @@
  * @property {string} source
  * @property {string} local
  * @property {string} state
+ * @property {number} uploadBytes
+ * @property {number} downloadBytes
  * @property {string} startedAt
  * @property {string} updatedAt
  * @property {string} error

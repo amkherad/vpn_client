@@ -22,6 +22,27 @@
  * @property {number} count
  */
 
+/**
+ * @typedef {Object} TrafficCounter
+ * @property {number} uploadBytes
+ * @property {number} downloadBytes
+ */
+
+/**
+ * @typedef {Object} ComponentTraffic
+ * @property {string} id
+ * @property {number} uploadBytes
+ * @property {number} downloadBytes
+ */
+
+/**
+ * @typedef {Object} TrafficMetrics
+ * @property {TrafficCounter} overall
+ * @property {TrafficCounter} session
+ * @property {ComponentTraffic[]} inbounds
+ * @property {ComponentTraffic[]} outbounds
+ */
+
 // In interface mode, this file is likely to contain just comments.
 // We add a dummy export statement to ensure it is recognised as an ES module.
 export {};

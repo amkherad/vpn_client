@@ -75,19 +75,21 @@ type RouteDecision struct {
 // ConnectionSnapshot describes one stream session for monitoring surfaces.
 // Addresses are strings so snapshots remain safe to serialize across UI bindings.
 type ConnectionSnapshot struct {
-	ID          string      `json:"id"`
-	Type        string      `json:"type"`
-	Identifier  string      `json:"identifier"`
-	InboundID   string      `json:"inboundId"`
-	OutboundID  string      `json:"outboundId"`
-	Route       string      `json:"route"`
-	Destination Destination `json:"destination"`
-	Source      string      `json:"source"`
-	Local       string      `json:"local"`
-	State       string      `json:"state"`
-	StartedAt   time.Time   `json:"startedAt"`
-	UpdatedAt   time.Time   `json:"updatedAt"`
-	Error       string      `json:"error"`
+	ID            string      `json:"id"`
+	Type          string      `json:"type"`
+	Identifier    string      `json:"identifier"`
+	InboundID     string      `json:"inboundId"`
+	OutboundID    string      `json:"outboundId"`
+	Route         string      `json:"route"`
+	Destination   Destination `json:"destination"`
+	Source        string      `json:"source"`
+	Local         string      `json:"local"`
+	State         string      `json:"state"`
+	UploadBytes   uint64      `json:"uploadBytes"`
+	DownloadBytes uint64      `json:"downloadBytes"`
+	StartedAt     time.Time   `json:"startedAt"`
+	UpdatedAt     time.Time   `json:"updatedAt"`
+	Error         string      `json:"error"`
 }
 
 type ConnectionObserver func(ConnectionSnapshot)

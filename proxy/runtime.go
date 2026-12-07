@@ -30,6 +30,7 @@ type InboundRuntimeStatus struct {
 
 type runningInbound struct {
 	address string
+	route   string
 	router  *routing.Router
 }
 
@@ -43,6 +44,10 @@ type InboundRuntime struct {
 	trafficMu       sync.RWMutex
 	traffic         map[string]routing.ConnectionSnapshot
 	trafficCapacity int
+	trafficOverall  TrafficCounter
+	trafficInbound  map[string]TrafficCounter
+	trafficOutbound map[string]TrafficCounter
+	trafficActive   map[string]routing.ConnectionSnapshot
 }
 
 const (
@@ -56,11 +61,57 @@ type TrafficSettings struct {
 	Count    int `json:"count"`
 }
 
+type TrafficCounter struct {
+	UploadBytes   uint64 `json:"uploadBytes"`
+	DownloadBytes uint64 `json:"downloadBytes"`
+}
+
+type ComponentTraffic struct {
+	ID string `json:"id"`
+	TrafficCounter
+}
+
+type TrafficMetrics struct {
+	Overall   TrafficCounter     `json:"overall"`
+	Session   TrafficCounter     `json:"session"`
+	Inbounds  []ComponentTraffic `json:"inbounds"`
+	Outbounds []ComponentTraffic `json:"outbounds"`
+}
+
 func NewInboundRuntime(logger *slog.Logger) *InboundRuntime {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &InboundRuntime{active: make(map[string]runningInbound), outbounds: make(map[string]routing.StreamOutbound), traffic: make(map[string]routing.ConnectionSnapshot), trafficCapacity: DefaultTrafficCapacity, logger: logger.With("component", "http_proxy")}
+	return &InboundRuntime{active: make(map[string]runningInbound), outbounds: make(map[string]routing.StreamOutbound), traffic: make(map[string]routing.ConnectionSnapshot), trafficCapacity: DefaultTrafficCapacity, trafficInbound: make(map[string]TrafficCounter), trafficOutbound: make(map[string]TrafficCounter), trafficActive: make(map[string]routing.ConnectionSnapshot), logger: logger.With("component", "http_proxy")}
+}
+
+func (m *InboundRuntime) TrafficMetrics() TrafficMetrics {
+	m.trafficMu.RLock()
+	defer m.trafficMu.RUnlock()
+	result := TrafficMetrics{Overall: m.trafficOverall, Inbounds: countersToSlice(m.trafficInbound), Outbounds: countersToSlice(m.trafficOutbound)}
+	for _, item := range m.trafficActive {
+		result.Session.UploadBytes += item.UploadBytes
+		result.Session.DownloadBytes += item.DownloadBytes
+	}
+	return result
+}
+
+func (m *InboundRuntime) ResetTrafficMetrics() TrafficMetrics {
+	m.trafficMu.Lock()
+	m.trafficOverall = TrafficCounter{}
+	m.trafficInbound = make(map[string]TrafficCounter)
+	m.trafficOutbound = make(map[string]TrafficCounter)
+	m.trafficMu.Unlock()
+	return m.TrafficMetrics()
+}
+
+func countersToSlice(values map[string]TrafficCounter) []ComponentTraffic {
+	items := make([]ComponentTraffic, 0, len(values))
+	for id, value := range values {
+		items = append(items, ComponentTraffic{ID: id, TrafficCounter: value})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	return items
 }
 
 // RegisterOutbound makes an independently managed outbound available to all
@@ -159,6 +210,42 @@ func (m *InboundRuntime) Traffic() []routing.ConnectionSnapshot {
 
 func (m *InboundRuntime) observeTraffic(item routing.ConnectionSnapshot) {
 	m.trafficMu.Lock()
+	previous, existed := m.trafficActive[item.ID]
+	if item.UploadBytes >= previous.UploadBytes && existed {
+		delta := item.UploadBytes - previous.UploadBytes
+		m.trafficOverall.UploadBytes += delta
+		inboundID := strings.TrimPrefix(item.InboundID, "http-connect:")
+		if inboundID != "" {
+			value := m.trafficInbound[inboundID]
+			value.UploadBytes += delta
+			m.trafficInbound[inboundID] = value
+		}
+	}
+	if item.DownloadBytes >= previous.DownloadBytes && existed {
+		delta := item.DownloadBytes - previous.DownloadBytes
+		m.trafficOverall.DownloadBytes += delta
+		inboundID := strings.TrimPrefix(item.InboundID, "http-connect:")
+		if inboundID != "" {
+			value := m.trafficInbound[inboundID]
+			value.DownloadBytes += delta
+			m.trafficInbound[inboundID] = value
+		}
+		if item.OutboundID != "" {
+			value := m.trafficOutbound[item.OutboundID]
+			value.DownloadBytes += delta
+			m.trafficOutbound[item.OutboundID] = value
+		}
+	}
+	if item.UploadBytes > previous.UploadBytes && existed && item.OutboundID != "" {
+		value := m.trafficOutbound[item.OutboundID]
+		value.UploadBytes += item.UploadBytes - previous.UploadBytes
+		m.trafficOutbound[item.OutboundID] = value
+	}
+	if item.State == "closed" || item.State == "failed" {
+		delete(m.trafficActive, item.ID)
+	} else {
+		m.trafficActive[item.ID] = item
+	}
 	m.traffic[item.ID] = item
 	if len(m.traffic) > m.trafficCapacity {
 		var oldestID string
@@ -212,7 +299,7 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 	if route == "" || route == "default-route" {
 		route = direct.OutboundID
 	}
-	if exists && current.address == address {
+	if exists && current.address == address && current.route == route {
 		return InboundRuntimeStatus{Listening: true, Address: address}, nil
 	}
 	if exists {
@@ -238,12 +325,15 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 		OnConnection:    m.observeTraffic,
 	}, m.logger)
 	if err != nil {
+		m.logger.Error("HTTP proxy listener configuration failed: "+err.Error(), "inbound_id", config.ID, "address", address, "error", err)
 		return InboundRuntimeStatus{}, err
 	}
+	m.logger.Info("starting HTTP proxy listener", "inbound_id", config.ID, "address", address, "route", selectorID)
 	if err := router.Start(ctx); err != nil {
+		m.logger.Error("HTTP proxy listener startup failed: "+err.Error(), "inbound_id", config.ID, "address", address, "route", selectorID, "error", err)
 		return InboundRuntimeStatus{}, fmt.Errorf("start HTTP proxy listener: %w", err)
 	}
-	m.active[config.ID] = runningInbound{address: address, router: router}
+	m.active[config.ID] = runningInbound{address: address, route: route, router: router}
 	m.logger.Info("HTTP proxy listener started", "inbound_id", config.ID, "address", address, "route", selectorID)
 	return InboundRuntimeStatus{Listening: true, Address: address}, nil
 }
@@ -268,5 +358,13 @@ func (m *InboundRuntime) Close() {
 }
 
 func shutdownRouter(ctx context.Context, router *routing.Router) error {
-	return router.Shutdown(ctx)
+	err := router.Shutdown(ctx)
+	// Router shutdown force-closes sessions that outlive its internal grace
+	// period. That is a completed stop when the caller's own context is still
+	// valid; only report shutdown as failed when the caller canceled the request
+	// or another shutdown error occurred.
+	if errors.Is(err, routing.ErrGracefulShutdownDeadline) && (ctx == nil || ctx.Err() == nil) {
+		return nil
+	}
+	return err
 }

@@ -12,7 +12,7 @@ Long lived SSH forwarding transports can stop making progress without promptly r
 
 Implement SSH TCP forwarding in `outbound/ssh` as a `routing.StreamOutbound`. Each configured outbound owns 1–10 independent SSH clients (default 1), chooses the least-active healthy client for each TCP destination, and issues a reply-requested OpenSSH keepalive at the configured interval (minimum 500ms). A failed or unanswered health check closes and removes that client; the supervisor attempts to restore the configured pool size.
 
-Verify server host keys using the user's OpenSSH `~/.ssh/known_hosts`. Accept passwords or private keys through transient UI service calls. Persist only non-secret connection settings in browser storage; never log authentication data. The UI service owns SSH pool lifecycle, while per-inbound router adapters delegate dials without owning or closing the shared pools.
+Verify server host keys using the user's OpenSSH `~/.ssh/known_hosts`. Accept passwords, pasted private keys, private key files, or signers from the local SSH agent through transient UI service calls. Persist only non-secret connection settings in browser storage; never log authentication data. The UI service owns SSH pool lifecycle, while per-inbound router adapters delegate dials without owning or closing the shared pools.
 
 ## Consequences
 
