@@ -1,0 +1,9 @@
+.button.danger {
+  background: #c83d42;
+  color: #fff;
+  box-shadow: 0 5px 11px #c83d4220;
+}
+
+.button.danger:hover:not(:disabled) {
+  background: #ad3035;
+}

@@ -4,7 +4,8 @@ go 1.27
 
 require (
 	github.com/wailsapp/wails/v3 v3.0.0
-	golang.org/x/sys v0.48.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/sys v0.50.0
 )
 
 require (

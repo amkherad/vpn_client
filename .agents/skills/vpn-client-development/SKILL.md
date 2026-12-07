@@ -21,7 +21,7 @@ Use this project guidance when extending the VPN client.
 - The GUI is embedded static HTML/CSS/JavaScript under `web/` and hosted in a Wails desktop window.
 - `UIService` is the Wails binding adapter for UI actions.
 - `App` owns the lifecycle snapshot and calls `TunnelProvider`.
-- `UnavailableTunnelProvider` intentionally reports that SSH and HTTP proxy support are not implemented.
+- SSH TCP forwarding is implemented in `outbound/ssh`; keep it behind `routing.StreamOutbound` and verify host keys with OpenSSH `known_hosts`.
 - Credentials are submitted transiently and cleared from the form after the response.
 - `LogBuffer` is a bounded rotating in-memory store; the Logs screen reads entries incrementally.
 - Traffic snapshots expose a normalized destination-host identifier for stream proxy sessions. The monitor groups by traffic type and identifier; its configurable session-history count is independent of the router's relay copy-buffer size.
@@ -32,7 +32,7 @@ Use this project guidance when extending the VPN client.
 
 1. Define provider lifetime, cancellation, repeated start/stop, and shutdown semantics.
 2. Implement and independently validate the local HTTP proxy listener.
-3. Implement SSH password and private-key authentication behind the provider boundary.
+3. Preserve transient-only SSH credentials, bounded pool sizes (1–10), health intervals of at least 500ms, and orderly pool shutdown.
 4. Add configuration validation and lifecycle error reporting without exposing secrets.
 5. Add platform adapters only for OS-specific features such as launch-on-login, tray controls, or system proxy settings.
 

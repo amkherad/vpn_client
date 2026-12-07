@@ -32,6 +32,19 @@ export const AuthMethod = {
  */
 
 /**
+ * @typedef {Object} SSHOutboundRequest
+ * @property {string} id
+ * @property {string} host
+ * @property {number} port
+ * @property {string} username
+ * @property {string} authMethod
+ * @property {string} password
+ * @property {string} privateKey
+ * @property {number} concurrentConnections
+ * @property {number} healthCheckIntervalMillis
+ */
+
+/**
  * @typedef {Object} SystemProxyStatus
  * @property {boolean} enabled
  * @property {string} inboundId

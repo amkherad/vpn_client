@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
+	sshoutbound "vpn_client/outbound/ssh"
 	"vpn_client/proxy"
 	"vpn_client/proxy/systemproxy"
 	"vpn_client/routing"
@@ -24,6 +26,20 @@ type UIService struct {
 	proxyMu         sync.Mutex
 	proxyController systemproxy.Controller
 	proxyInboundID  string
+	sshMu           sync.Mutex
+	sshPools        map[string]*sshoutbound.Pool
+}
+
+type SSHOutboundRequest struct {
+	ID                        string `json:"id"`
+	Host                      string `json:"host"`
+	Port                      uint16 `json:"port"`
+	Username                  string `json:"username"`
+	AuthMethod                string `json:"authMethod"`
+	Password                  string `json:"password"`
+	PrivateKey                string `json:"privateKey"`
+	ConcurrentConnections     int    `json:"concurrentConnections"`
+	HealthCheckIntervalMillis int    `json:"healthCheckIntervalMillis"`
 }
 
 type SystemProxyStatus struct {
@@ -32,7 +48,61 @@ type SystemProxyStatus struct {
 }
 
 func NewUIService(app *App, logbuf *LogBuffer, logger *slog.Logger) *UIService {
-	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController()}
+	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool)}
+}
+
+func (s *UIService) StartSSHOutbound(request SSHOutboundRequest) (sshoutbound.Status, error) {
+	s.sshMu.Lock()
+	defer s.sshMu.Unlock()
+	if existing := s.sshPools[strings.TrimSpace(request.ID)]; existing != nil {
+		return existing.Status(), errors.New("SSH outbound is already connected")
+	}
+	interval := time.Duration(request.HealthCheckIntervalMillis) * time.Millisecond
+	pool, err := sshoutbound.New(sshoutbound.Config{ID: request.ID, Host: request.Host, Port: request.Port, Username: request.Username, AuthMethod: request.AuthMethod, Password: request.Password, PrivateKey: request.PrivateKey, ConcurrentConnections: request.ConcurrentConnections, HealthCheckInterval: interval})
+	if err != nil {
+		s.logger.Warn("SSH outbound configuration rejected", "outbound_id", request.ID, "error", err)
+		return sshoutbound.Status{}, err
+	}
+	if err = pool.Start(context.Background()); err != nil {
+		_ = pool.Close()
+		s.logger.Error("SSH outbound startup failed", "outbound_id", request.ID, "error", err)
+		return sshoutbound.Status{}, err
+	}
+	if err = s.runtime.RegisterOutbound(pool.ID(), pool); err != nil {
+		_ = pool.Close()
+		return sshoutbound.Status{}, err
+	}
+	s.sshPools[pool.ID()] = pool
+	s.logger.Info("SSH outbound connected", "outbound_id", pool.ID(), "healthy_connections", pool.Status().Connected, "desired_connections", pool.Status().Desired)
+	return pool.Status(), nil
+}
+
+func (s *UIService) StopSSHOutbound(id string) error {
+	s.sshMu.Lock()
+	defer s.sshMu.Unlock()
+	id = strings.TrimSpace(id)
+	pool := s.sshPools[id]
+	if pool == nil {
+		return nil
+	}
+	s.runtime.RemoveOutbound(id)
+	delete(s.sshPools, id)
+	if err := pool.Close(); err != nil {
+		s.logger.Warn("SSH outbound close failed", "outbound_id", id, "error", err)
+		return err
+	}
+	s.logger.Info("SSH outbound stopped", "outbound_id", id)
+	return nil
+}
+
+func (s *UIService) GetSSHOutboundStatuses() []sshoutbound.Status {
+	s.sshMu.Lock()
+	defer s.sshMu.Unlock()
+	statuses := make([]sshoutbound.Status, 0, len(s.sshPools))
+	for _, pool := range s.sshPools {
+		statuses = append(statuses, pool.Status())
+	}
+	return statuses
 }
 
 func (s *UIService) SetHTTPInbound(config proxy.HTTPInboundConfig, enabled bool) (proxy.InboundRuntimeStatus, error) {
@@ -122,6 +192,15 @@ func (s *UIService) close() {
 	}
 	s.proxyMu.Unlock()
 	s.runtime.Close()
+	s.sshMu.Lock()
+	for id, pool := range s.sshPools {
+		s.runtime.RemoveOutbound(id)
+		if err := pool.Close(); err != nil {
+			s.logger.Warn("SSH outbound shutdown failed", "outbound_id", id, "error", err)
+		}
+	}
+	s.sshPools = make(map[string]*sshoutbound.Pool)
+	s.sshMu.Unlock()
 }
 
 func (s *UIService) GetState() TunnelSnapshot {

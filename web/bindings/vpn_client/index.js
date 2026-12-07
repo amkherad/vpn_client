@@ -23,6 +23,10 @@ import * as $models from "./models.js";
  */
 
 /**
+ * @typedef {$models.SSHOutboundRequest} SSHOutboundRequest
+ */
+
+/**
  * @typedef {$models.SystemProxyStatus} SystemProxyStatus
  */
 

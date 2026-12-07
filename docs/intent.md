@@ -6,7 +6,7 @@ Build a cross-platform VPN client whose first transport is an SSH tunnel. The us
 
 ## Current iteration
 
-The application uses Wails to host the shared HTML/CSS/JavaScript interface in the platform webview and bind its actions to Go services. The Home screen can save and control multiple HTTP CONNECT inbound listeners and SSH outbound configurations, select an outbound route per inbound, and always offers `DefaultRoute` for direct system networking. Users can temporarily assign a running inbound as the desktop HTTP/HTTPS proxy; the original system proxy settings are restored when that assignment is cleared, the inbound is stopped, or the application exits. The Traffic monitor groups stream sessions by traffic type and identifier (the destination host for proxy connections), then presents each retained connection in a group details view. Users can configure the retained traffic entry count independently from the router relay copy buffer size. The HTTP CONNECT inbound and direct system route are implemented. SSH outbound connections and plain HTTP absolute-form proxy requests remain unavailable, and the UI must never claim an SSH tunnel is connected until a provider actually establishes one.
+The application uses Wails to host the shared HTML/CSS/JavaScript interface in the platform webview and bind its actions to Go services. The Home screen can save and control multiple HTTP CONNECT inbound listeners and SSH outbound configurations, select an outbound route per inbound, and always offers `DefaultRoute` for direct system networking. Users can temporarily assign a running inbound as the desktop HTTP/HTTPS proxy; the original system proxy settings are restored when that assignment is cleared, the inbound is stopped, or the application exits. The Traffic monitor groups stream sessions by traffic type and identifier (the destination host for proxy connections), then presents each retained connection in a group details view. Users can configure the retained traffic entry count independently from the router relay copy buffer size. The HTTP CONNECT inbound, direct system route, and SSH TCP forwarding outbound are implemented. SSH uses a configurable pool of up to ten independently authenticated transports, selects the least-loaded healthy transport for each destination, periodically checks each transport, and verifies host keys against the user's OpenSSH `known_hosts` file.
 
 ## Product principles
 
@@ -21,8 +21,8 @@ The application uses Wails to host the shared HTML/CSS/JavaScript interface in t
 ## Initial acceptance criteria
 
 - A user can launch the app and control it from a native desktop window on supported platforms.
-- The UI accepts SSH host, port, username, password or private key and provides connect/disconnect controls.
-- The UI reflects lifecycle state and explains that SSH/proxy support is not implemented.
+- The UI accepts SSH host, port, username, password or private key, pool size, and health-check interval and provides connect/disconnect controls.
+- The UI persists non-secret SSH settings; credentials are passed to the service transiently and held only in memory while connected.
 - The UI provides Home, Logs, and Settings pages through an icon-only left navigation bar.
 - Home provides inbound and outbound configuration lists, with Inbounds and Outbounds in the side navigation and dedicated add forms. Inbounds have a saved desired enabled state and default to `DefaultRoute`, even when no SSH outbound exists.
 - Logs are structured, colored by severity, and retained in a bounded rotating memory buffer.

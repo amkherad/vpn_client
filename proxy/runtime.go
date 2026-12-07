@@ -37,6 +37,7 @@ type runningInbound struct {
 type InboundRuntime struct {
 	mu              sync.Mutex
 	active          map[string]runningInbound
+	outbounds       map[string]routing.StreamOutbound
 	logger          *slog.Logger
 	closed          bool
 	trafficMu       sync.RWMutex
@@ -59,7 +60,47 @@ func NewInboundRuntime(logger *slog.Logger) *InboundRuntime {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &InboundRuntime{active: make(map[string]runningInbound), traffic: make(map[string]routing.ConnectionSnapshot), trafficCapacity: DefaultTrafficCapacity, logger: logger.With("component", "http_proxy")}
+	return &InboundRuntime{active: make(map[string]runningInbound), outbounds: make(map[string]routing.StreamOutbound), traffic: make(map[string]routing.ConnectionSnapshot), trafficCapacity: DefaultTrafficCapacity, logger: logger.With("component", "http_proxy")}
+}
+
+// RegisterOutbound makes an independently managed outbound available to all
+// inbound routers. Registration does not transfer lifecycle ownership.
+func (m *InboundRuntime) RegisterOutbound(id string, outbound routing.StreamOutbound) error {
+	id = strings.TrimSpace(id)
+	if id == "" || outbound == nil || outbound.ID() != id {
+		return errors.New("outbound ID and implementation must match")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("inbound runtime is shut down")
+	}
+	m.outbounds[id] = outbound
+	return nil
+}
+
+func (m *InboundRuntime) RemoveOutbound(id string) {
+	m.mu.Lock()
+	delete(m.outbounds, id)
+	m.mu.Unlock()
+}
+
+type managedOutbound struct {
+	id      string
+	runtime *InboundRuntime
+}
+
+func (o *managedOutbound) ID() string                  { return o.id }
+func (o *managedOutbound) Start(context.Context) error { return nil }
+func (o *managedOutbound) Close() error                { return nil }
+func (o *managedOutbound) Dial(ctx context.Context, request routing.DialRequest) (net.Conn, error) {
+	o.runtime.mu.Lock()
+	outbound := o.runtime.outbounds[o.id]
+	o.runtime.mu.Unlock()
+	if outbound == nil {
+		return nil, fmt.Errorf("outbound %q is not connected", o.id)
+	}
+	return outbound.Dial(ctx, request)
 }
 
 func (m *InboundRuntime) TrafficSettings() TrafficSettings {
@@ -167,12 +208,9 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 		m.logger.Info("HTTP proxy listener stopped", "inbound_id", config.ID)
 		return InboundRuntimeStatus{Address: address}, nil
 	}
-	if config.Route != "" && config.Route != direct.OutboundID {
-		if exists {
-			_ = shutdownRouter(ctx, current.router)
-			delete(m.active, config.ID)
-		}
-		return InboundRuntimeStatus{}, fmt.Errorf("outbound %q is not available; select DefaultRoute", config.Route)
+	route := config.Route
+	if route == "" || route == "default-route" {
+		route = direct.OutboundID
 	}
 	if exists && current.address == address {
 		return InboundRuntimeStatus{Listening: true, Address: address}, nil
@@ -185,11 +223,16 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 	}
 
 	inbound := httpconnect.New("http-connect:"+config.ID, address)
-	outbound := direct.New()
+	outbounds := []routing.StreamOutbound{direct.New()}
+	selectorID := direct.OutboundID
+	if route != direct.OutboundID {
+		outbounds = append(outbounds, &managedOutbound{id: route, runtime: m})
+		selectorID = route
+	}
 	router, err := routing.NewRouter(routing.RouterConfig{
 		Inbound:         inbound,
-		Outbounds:       []routing.StreamOutbound{outbound},
-		Selector:        routing.FixedRouteSelector{OutboundID: direct.OutboundID},
+		Outbounds:       outbounds,
+		Selector:        routing.FixedRouteSelector{OutboundID: selectorID},
 		MaxConnections:  128,
 		ShutdownTimeout: 5 * time.Second,
 		OnConnection:    m.observeTraffic,
@@ -201,7 +244,7 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 		return InboundRuntimeStatus{}, fmt.Errorf("start HTTP proxy listener: %w", err)
 	}
 	m.active[config.ID] = runningInbound{address: address, router: router}
-	m.logger.Info("HTTP proxy listener started", "inbound_id", config.ID, "address", address, "route", direct.OutboundID)
+	m.logger.Info("HTTP proxy listener started", "inbound_id", config.ID, "address", address, "route", selectorID)
 	return InboundRuntimeStatus{Listening: true, Address: address}, nil
 }
 

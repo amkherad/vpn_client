@@ -14,6 +14,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "/wails
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as sshoutbound$0 from "./outbound/ssh/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as proxy$0 from "./proxy/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -58,6 +61,13 @@ export function GetLogSettings() {
  */
 export function GetLogs(afterID) {
     return $Call.ByID(1027555094, afterID);
+}
+
+/**
+ * @returns {$CancellablePromise<sshoutbound$0.Status[] | null>}
+ */
+export function GetSSHOutboundStatuses() {
+    return $Call.ByID(3562491411);
 }
 
 /**
@@ -136,4 +146,20 @@ export function SetSystemProxy(config) {
  */
 export function SetTrafficCapacity(capacity) {
     return $Call.ByID(3848937942, capacity);
+}
+
+/**
+ * @param {$models.SSHOutboundRequest} request
+ * @returns {$CancellablePromise<sshoutbound$0.Status>}
+ */
+export function StartSSHOutbound(request) {
+    return $Call.ByID(2219276261, request);
+}
+
+/**
+ * @param {string} id
+ * @returns {$CancellablePromise<void>}
+ */
+export function StopSSHOutbound(id) {
+    return $Call.ByID(3780582635, id);
 }
