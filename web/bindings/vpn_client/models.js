@@ -32,6 +32,12 @@ export const AuthMethod = {
  */
 
 /**
+ * @typedef {Object} SystemProxyStatus
+ * @property {boolean} enabled
+ * @property {string} inboundId
+ */
+
+/**
  * TunnelConfig contains transient credentials. Implementations must not persist secrets.
  * @typedef {Object} TunnelConfig
  * @property {string} host

@@ -36,7 +36,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	service := NewUIService(NewApp(NewUnavailableTunnelProvider(), logger.With("component", "tunnel")), logBuffer)
+	service := NewUIService(NewApp(NewUnavailableTunnelProvider(), logger.With("component", "tunnel")), logBuffer, logger.With("component", "ui"))
 	app := application.New(application.Options{
 		Name:        "VPN Client",
 		Description: "Cross-platform VPN client",
@@ -61,8 +61,10 @@ func main() {
 		URL:              "/",
 	})
 
-	if err := app.Run(); err != nil {
-		logger.Error("application exited with an error", "error", err)
+	runErr := app.Run()
+	service.close()
+	if runErr != nil {
+		logger.Error("application exited with an error", "error", runErr)
 		os.Exit(1)
 	}
 	logger.Info("application stopped")

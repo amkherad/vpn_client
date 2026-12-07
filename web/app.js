@@ -1,99 +1,64 @@
-import { UIService } from './bindings/vpn_client/index.js';
+﻿import { UIService } from './bindings/vpn_client/index.js';
 
-const form=document.querySelector('#connectionForm');
-let authMethod='password';
-let activePage='home';
-let lastLogID=0;
-let loadingLogs=false;
-document.querySelectorAll('.tab').forEach(tab=>tab.addEventListener('click',()=>{
-  authMethod=tab.dataset.auth;
-  document.querySelectorAll('.tab').forEach(item=>item.classList.toggle('active',item===tab));
-  document.querySelector('#passwordField').hidden=authMethod!=='password';
-  document.querySelector('#keyField').hidden=authMethod!=='private_key';
-}));
-
-function render(state){
-  const names={idle:'Idle',connecting:'Connecting',connected:'Connected',disconnecting:'Disconnecting',failed:'Unavailable'};
-  document.querySelector('#statusText').textContent=names[state.state]||state.state;
-  document.querySelector('#stateTitle').textContent=names[state.state]||state.state;
-  document.querySelector('#stateMessage').textContent=state.message;
-  document.querySelector('#proxyAddress').textContent=state.proxy_address||'Not active';
-  document.querySelector('#status').className=`status ${state.state}`;
-  document.querySelector('#pulse').className=`pulse ${state.state}`;
-  document.querySelector('#connectButton').disabled=['connecting','connected','disconnecting'].includes(state.state);
-  document.querySelector('#disconnectButton').disabled=!['connected','connecting','disconnecting'].includes(state.state);
+let activePage='home', lastLogID=0, loadingLogs=false, authMethod='password', unreadLogs=0, selectedTrafficGroupKey='', systemProxyInboundID='';
+let trafficConnections=[];
+const DEFAULT_ROUTE={id:'default-route',name:'DefaultRoute',type:'default',description:'Use the system default network connection'};
+const readConfigs=(key)=>{try{return JSON.parse(localStorage.getItem(key)||'[]')}catch{return []}};
+let inbounds=readConfigs('vpn.inbounds'), outbounds=readConfigs('vpn.outbounds');
+const inboundRuntimeStates=new Map();
+const persist=()=>{localStorage.setItem('vpn.inbounds',JSON.stringify(inbounds));localStorage.setItem('vpn.outbounds',JSON.stringify(outbounds))};
+const esc=(value)=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function inboundRuntimeConfig(item){return{id:item.id,address:item.address,port:Number(item.port),route:item.route||DEFAULT_ROUTE.id}}
+function proxyEndpoint(item){let host=String(item.address||'').trim().replace(/^\[|\]$/g,'');if(!host||host==='0.0.0.0'||host==='::')host='127.0.0.1';if(host.includes(':'))host=`[${host}]`;return`http://${host}:${Number(item.port)}`}
+async function copyText(value){if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(value);return}catch{}}const field=document.createElement('textarea');field.value=value;field.setAttribute('readonly','');field.style.position='fixed';field.style.opacity='0';document.body.append(field);field.select();const copied=document.execCommand('copy');field.remove();if(!copied)throw new Error('Clipboard access is unavailable')}
+async function updateSystemProxySelection(){try{const status=await UIService.GetSystemProxyStatus();systemProxyInboundID=status.inboundId||''}catch{}}
+async function syncInboundRuntime(item){
+  if(item.enabled===false){try{const status=await UIService.SetHTTPInbound(inboundRuntimeConfig(item),false);inboundRuntimeStates.set(item.id,{listening:false,address:status.address})}catch(error){inboundRuntimeStates.set(item.id,{error:String(error)})}await updateSystemProxySelection();renderConfigs();return}
+  inboundRuntimeStates.set(item.id,{starting:true});renderConfigs();
+  try{const status=await UIService.SetHTTPInbound(inboundRuntimeConfig(item),true);inboundRuntimeStates.set(item.id,{listening:status.listening,address:status.address})}
+  catch(error){inboundRuntimeStates.set(item.id,{error:String(error)})}
+  await updateSystemProxySelection();renderConfigs();
 }
-
-async function refresh(){try{render(await UIService.GetState())}catch{document.querySelector('#statusText').textContent='Offline'}}
-
-async function loadLogs(reset=false){
-  if(loadingLogs)return;
-  loadingLogs=true;
-  const list=document.querySelector('#logList');
-  try{
-    if(reset){lastLogID=0;list.replaceChildren()}
-    const entries=await UIService.GetLogs(lastLogID);
-    if(entries.length&&entries[0].id<=lastLogID){list.replaceChildren();lastLogID=0}
-    for(const entry of entries){
-      const row=document.createElement('div');
-      row.className=`log-entry level-${entry.level.toLowerCase()}`;
-      const time=document.createElement('time');
-      time.className='log-time';time.dateTime=entry.timestamp;time.title=entry.timestamp;
-      time.textContent=new Date(entry.timestamp).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
-      const level=document.createElement('span');level.className='log-level';level.textContent=entry.level;
-      const component=document.createElement('span');component.className='log-component';component.textContent=entry.component;
-      const message=document.createElement('span');message.className='log-message';message.textContent=entry.message;
-      row.append(time,level,component,message);list.append(row);lastLogID=Math.max(lastLogID,entry.id);
-    }
-    while(list.children.length>300)list.firstElementChild.remove();
-    document.querySelector('#emptyLogs').classList.toggle('visible',list.children.length===0);
-    document.querySelector('#logCount').textContent=list.children.length?`${list.children.length} recent entries`:'Waiting for events';
-    if(entries.length&&activePage==='logs')list.scrollTop=list.scrollHeight;
-  }catch(error){document.querySelector('#logCount').textContent=`Could not load logs: ${String(error)}`}
-  finally{loadingLogs=false}
+function renderConfigs(){
+  const routeOptions=[DEFAULT_ROUTE,...outbounds].map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
+  const home=document.querySelector('#homeInboundList');
+  home.innerHTML=inbounds.length?inbounds.map(x=>{const runtime=inboundRuntimeStates.get(x.id);const status=runtime?.error?`Failed · ${runtime.error}`:runtime?.starting?'Starting…':runtime?.listening?`Listening at ${runtime.address}`:'Stopped';const statusClass=runtime?.error?'is-error':runtime?.starting?'is-warning':runtime?.listening?'is-active':'is-inactive';const proxyActive=systemProxyInboundID===x.id;return`<article class="home-inbound-row"><div class="home-inbound-main"><strong>${esc(x.name)}</strong><span>${esc(x.address)}:${esc(x.port)} · HTTP proxy</span><small class="runtime-status ${statusClass}" role="status">${esc(status)}${proxyActive?' · System proxy active':''}</small></div><div class="home-inbound-controls"><button class="button secondary copy-proxy-control" data-copy-proxy="${esc(x.id)}" type="button" aria-label="Copy proxy config" title="Copy ${esc(proxyEndpoint(x))} to clipboard"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg></button><button class="button secondary system-proxy-control" data-system-proxy="${esc(x.id)}" type="button">${proxyActive?'Restore system proxy':'Set as system proxy'}</button><button class="button ${x.enabled===false?'primary':'secondary'} inbound-control" data-toggle-inbound="${esc(x.id)}" type="button">${x.enabled===false?'Start':'Stop'}</button></div></article>`}).join(''):'<div class="empty-home card"><p>No inbound configurations yet.</p><button class="button primary compact" type="button" data-goto="inbound">Add an inbound</button></div>';
+  const inboundMarkup=inbounds.length?inbounds.map(x=>`<article class="config-row"><div><strong>${esc(x.name)}</strong><small>HTTP proxy · ${esc(x.address)}:${esc(x.port)}</small><label class="route-choice">Route<select data-route-for="${esc(x.id)}">${routeOptions}</select></label></div><label class="enabled-toggle"><input type="checkbox" data-enable-inbound="${esc(x.id)}" ${x.enabled!==false?'checked':''}><span>${x.enabled===false?'Off':'On'}</span></label><button class="icon-action" data-remove-inbound="${esc(x.id)}" aria-label="Remove ${esc(x.name)}">×</button></article>`).join(''):'<p class="empty-config">No inbounds configured yet.</p>';
+  const list=document.querySelector('#pageInboundList');list.innerHTML=inboundMarkup;
+  for(const target of [home,list]){target.querySelectorAll('[data-toggle-inbound]').forEach(button=>button.addEventListener('click',async()=>{const item=inbounds.find(x=>x.id===button.dataset.toggleInbound);item.enabled=item.enabled===false;persist();await syncInboundRuntime(item);await logUIEvent(item.enabled?'inbound_enabled':'inbound_disabled')}));target.querySelectorAll('[data-enable-inbound]').forEach(toggle=>toggle.addEventListener('change',async()=>{const item=inbounds.find(x=>x.id===toggle.dataset.enableInbound);item.enabled=toggle.checked;persist();await syncInboundRuntime(item);await logUIEvent(item.enabled?'inbound_enabled':'inbound_disabled')}));target.querySelectorAll('[data-route-for]').forEach(select=>{const item=inbounds.find(x=>x.id===select.dataset.routeFor);select.value=outbounds.some(o=>o.id===item.route)?item.route:DEFAULT_ROUTE.id;select.addEventListener('change',async()=>{item.route=select.value;persist();await syncInboundRuntime(item);await logUIEvent('inbound_route_changed')})});target.querySelectorAll('[data-remove-inbound]').forEach(b=>b.addEventListener('click',async()=>{const item=inbounds.find(x=>x.id===b.dataset.removeInbound);if(item){try{await UIService.SetHTTPInbound(inboundRuntimeConfig(item),false)}catch(error){inboundRuntimeStates.set(item.id,{error:String(error)});renderConfigs();return}}if(systemProxyInboundID===b.dataset.removeInbound)systemProxyInboundID='';inbounds=inbounds.filter(x=>x.id!==b.dataset.removeInbound);inboundRuntimeStates.delete(b.dataset.removeInbound);persist();renderConfigs();await logUIEvent('inbound_deleted')}))}
+  home.querySelectorAll('[data-copy-proxy]').forEach(button=>button.addEventListener('click',async()=>{const item=inbounds.find(x=>x.id===button.dataset.copyProxy);if(!item)return;const endpoint=proxyEndpoint(item);try{await copyText(endpoint);button.setAttribute('aria-label','Proxy config copied');button.title='Proxy config copied';await logUIEvent('inbound_proxy_copied')}catch(error){button.setAttribute('aria-label','Copy failed');button.title='Copy failed';await logUIEvent('inbound_proxy_copy_failed')}setTimeout(()=>{if(button.isConnected){button.setAttribute('aria-label','Copy proxy config');button.title=`Copy ${endpoint} to clipboard`}},1600)}));
+  home.querySelectorAll('[data-system-proxy]').forEach(button=>button.addEventListener('click',async()=>{const item=inbounds.find(x=>x.id===button.dataset.systemProxy);if(!item)return;button.disabled=true;try{if(systemProxyInboundID===item.id){await UIService.RestoreSystemProxy();systemProxyInboundID='';await logUIEvent('system_proxy_restored')}else{const result=await UIService.SetSystemProxy(inboundRuntimeConfig(item));systemProxyInboundID=result.inboundId;item.enabled=true;inboundRuntimeStates.set(item.id,{listening:true,address:`${item.address}:${item.port}`});persist();await logUIEvent('system_proxy_set')}renderConfigs()}catch(error){inboundRuntimeStates.set(item.id,{error:String(error)});renderConfigs()}}));
+  const outboundMarkup=[DEFAULT_ROUTE,...outbounds].map(x=>`<article class="config-row"><div><strong>${esc(x.name)}</strong><small>${x.type==='default'?esc(x.description):`SSH · ${esc(x.username)}@${esc(x.host)}:${esc(x.port)} · ${esc(x.authMethod==='private_key'?'Private key':'Password')}`}</small></div>${x.type==='default'?'':'<button class="icon-action" data-remove-outbound="'+esc(x.id)+'" aria-label="Remove '+esc(x.name)+'">×</button>'}</article>`).join('');
+  const outboundList=document.querySelector('#pageOutboundList');outboundList.innerHTML=outboundMarkup;outboundList.querySelectorAll('[data-remove-outbound]').forEach(b=>b.addEventListener('click',async()=>{const changed=inbounds.filter(i=>i.route===b.dataset.removeOutbound);outbounds=outbounds.filter(x=>x.id!==b.dataset.removeOutbound);for(const i of changed)i.route=DEFAULT_ROUTE.id;persist();renderConfigs();for(const i of changed)await syncInboundRuntime(i);await logUIEvent('outbound_deleted')}))
 }
-
-async function loadLogSettings(){
-  try{
-    const settings=await UIService.GetLogSettings();
-    document.querySelector('#logCapacity').value=String(settings.capacity);
-    document.querySelector('#retentionSummary').textContent=`${settings.count} of ${settings.capacity} entries currently retained in memory.`;
-  }catch(error){document.querySelector('#retentionSummary').textContent=`Could not load log settings: ${String(error)}`}
-}
-
-document.querySelectorAll('.nav-button').forEach(button=>button.addEventListener('click',async()=>{
-  activePage=button.dataset.page;
-  document.querySelectorAll('.nav-button').forEach(item=>item.classList.toggle('active',item===button));
-  document.querySelectorAll('.page').forEach(page=>page.hidden=page.id!==`page-${activePage}`);
-  document.querySelector('#pageTitle').textContent=button.title;
-  if(activePage==='logs')await loadLogs(true);
-  if(activePage==='settings')await loadLogSettings();
-}));
-
-document.querySelector('#clearLogs').addEventListener('click',async()=>{
-  await UIService.ClearLogs();
-  await loadLogs(true);
-  await loadLogSettings();
-});
-
-document.querySelector('#logSettingsForm').addEventListener('submit',async event=>{
-  event.preventDefault();
-  const capacity=Number(new FormData(event.currentTarget).get('capacity'));
-  const settings=await UIService.SetLogCapacity(capacity);
-  document.querySelector('#retentionSummary').textContent=`${settings.count} of ${settings.capacity} entries currently retained in memory.`;
-});
-form.addEventListener('submit',async event=>{
-  event.preventDefault();
-  const data=new FormData(form);
-  const config={host:data.get('host'),port:String(data.get('port')),username:data.get('username'),auth_method:authMethod};
-  if(authMethod==='password')config.password=data.get('password');else config.private_key=data.get('private_key');
-  document.querySelector('#connectButton').disabled=true;
-  try{render(await UIService.Connect(config))}catch(error){
-    render({state:'failed',message:String(error),proxy_address:'',implementation:'SSH and HTTP proxy are not implemented yet.'});
-  }finally{form.elements.password.value='';form.elements.private_key.value='';}
-});
-document.querySelector('#disconnectButton').addEventListener('click',async()=>{
-  try{render(await UIService.Disconnect())}catch(error){document.querySelector('#stateMessage').textContent=String(error)}
-});
-refresh();
-setInterval(()=>{if(activePage==='logs')loadLogs()},1500);
+async function logUIEvent(event){try{await UIService.LogUIEvent(event)}catch(error){console.error('Could not record UI event',error)}}
+function updateLogBadge(){const badge=document.querySelector('#logsBadge');badge.hidden=unreadLogs===0;badge.textContent=unreadLogs>99?'99+':String(unreadLogs);document.querySelector('[data-page="logs"]').setAttribute('aria-label',unreadLogs?`Logs, ${unreadLogs} unread entries`:'Logs')}
+function navigate(page){activePage=page;document.querySelectorAll('.page').forEach(x=>x.hidden=x.id!==`page-${page}`);document.querySelectorAll('.nav-button').forEach(x=>x.classList.toggle('active',x.dataset.page===(page==='traffic-details'?'traffic':page)));document.querySelector('#pageTitle').textContent=({home:'Home',logs:'Logs',settings:'Settings',inbound:'Inbounds',outbound:'Outbounds',traffic:'Traffic monitor','traffic-details':'Traffic details'})[page]||'Home';if(page==='logs'){unreadLogs=0;updateLogBadge();loadLogs(true)}if(page==='settings'){loadLogSettings();loadTrafficSettings()}if(page==='traffic'||page==='traffic-details')loadTraffic()}
+function trafficTime(value){return value?new Date(value).toLocaleString(): '—'}
+function trafficDestination(c){const d=c.destination||{};return `${d.host||'—'}:${d.port||'—'} (${d.network||'unknown'})`}
+function trafficInboundName(id){const key=String(id||'').replace(/^http-connect:/,'');return inbounds.find(x=>x.id===key)?.name||id||'—'}
+function trafficOutboundName(id){return id===DEFAULT_ROUTE.id?'DefaultRoute':outbounds.find(x=>x.id===id)?.name||id||'—'}
+function trafficGroupKey(c){return JSON.stringify([c.type||'stream',c.identifier||c.destination?.host||'unknown'])}
+function trafficGroups(){const groups=new Map();for(const c of trafficConnections){const key=trafficGroupKey(c);if(!groups.has(key))groups.set(key,{key,identifier:c.identifier||c.destination?.host||'unknown',type:c.type||'stream',connections:[],recentAt:c.updatedAt||c.startedAt});const group=groups.get(key);group.connections.push(c);if(new Date(c.updatedAt||c.startedAt)>new Date(group.recentAt))group.recentAt=c.updatedAt||c.startedAt}return[...groups.values()].sort((a,b)=>new Date(b.recentAt)-new Date(a.recentAt))}
+function renderTraffic(){const list=document.querySelector('#trafficList'),groups=trafficGroups();list.innerHTML=groups.map(g=>`<button class="traffic-row traffic-group" type="button" data-traffic-group="${esc(g.key)}"><div class="traffic-main"><strong>${esc(g.identifier)}</strong><span>${esc(g.type)} · ${g.connections.length} connection${g.connections.length===1?'':'s'}</span></div><time>${esc(trafficTime(g.recentAt))}</time><span class="traffic-group-open" aria-hidden="true">›</span></button>`).join('');document.querySelector('#trafficEmpty').hidden=groups.length>0;list.querySelectorAll('[data-traffic-group]').forEach(b=>b.addEventListener('click',()=>{selectedTrafficGroupKey=b.dataset.trafficGroup;renderTrafficDetails();navigate('traffic-details')}));if(activePage==='traffic-details')renderTrafficDetails()}
+function renderTrafficDetails(){const group=trafficGroups().find(g=>g.key===selectedTrafficGroupKey);const target=document.querySelector('#trafficDetails');if(!group){target.innerHTML='<p class="empty-config">This traffic group is no longer available.</p>';return}target.innerHTML=`<div class="traffic-group-heading"><strong>${esc(group.identifier)}</strong><span>${esc(group.type)} · ${group.connections.length} connection${group.connections.length===1?'':'s'}</span></div>${group.connections.map(c=>{const d=c.destination||{};const rows=[['Connection ID',c.id],['State',c.state],['Inbound',trafficInboundName(c.inboundId)],['Outbound',trafficOutboundName(c.outboundId)],['Route',trafficOutboundName(c.route)],['Network',d.network],['Destination',trafficDestination(c)],['Source address',c.source],['Local address',c.local],['Started',trafficTime(c.startedAt)],['Last update',trafficTime(c.updatedAt)],['Error',c.error]];return`<article class="traffic-session"><div class="traffic-session-heading"><strong>${esc(trafficDestination(c))}</strong><span>${esc(c.state||'unknown')}</span></div>${rows.filter(([,v])=>v!==''&&v!==undefined&&v!==null).map(([k,v])=>`<div class="traffic-detail-row"><span>${esc(k)}</span><strong>${esc(v)}</strong></div>`).join('')}</article>`}).join('')}`}
+async function loadTraffic(){try{trafficConnections=await UIService.GetTrafficConnections();renderTraffic()}catch(error){document.querySelector('#trafficList').innerHTML=`<p class="empty-config">Could not load connections: ${esc(error)}</p>`}}
+async function loadLogs(reset=false){if(loadingLogs)return;loadingLogs=true;const list=document.querySelector('#logList');try{if(reset){lastLogID=0;list.replaceChildren();unreadLogs=0;updateLogBadge()}const entries=await UIService.GetLogs(lastLogID);if(entries.length&&entries[0].id<=lastLogID){list.replaceChildren();lastLogID=0}for(const entry of entries){const row=document.createElement('div');row.className=`log-entry level-${entry.level.toLowerCase()}`;for(const [tag,cls,value] of [['time','log-time',new Date(entry.timestamp).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})],['span','log-level',entry.level],['span','log-component',entry.component],['span','log-message',entry.message]]){const el=document.createElement(tag);el.className=cls;el.textContent=value;row.append(el)}list.append(row);lastLogID=Math.max(lastLogID,entry.id)}if(entries.length&&activePage!=='logs'){unreadLogs+=entries.length;updateLogBadge()}while(list.children.length>300)list.firstElementChild.remove();document.querySelector('#emptyLogs').classList.toggle('visible',!list.children.length);document.querySelector('#logCount').textContent=list.children.length?`${list.children.length} recent entries`:'Waiting for events';if(entries.length&&activePage==='logs')window.scrollTo(0,document.documentElement.scrollHeight)}catch(error){document.querySelector('#logCount').textContent=`Could not load logs: ${String(error)}`}finally{loadingLogs=false}}
+async function initializeLogCursor(){try{const entries=await UIService.GetLogs(0);if(activePage!=='logs'&&entries.length)lastLogID=entries[entries.length-1].id}catch{}}
+async function loadLogSettings(){try{const x=await UIService.GetLogSettings();document.querySelector('#logCapacity').value=String(x.capacity);document.querySelector('#retentionSummary').textContent=`${x.count} of ${x.capacity} entries currently retained in memory.`}catch(error){document.querySelector('#retentionSummary').textContent=`Could not load log settings: ${String(error)}`}}
+document.querySelectorAll('.nav-button').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.page)));
+document.querySelectorAll('[data-goto]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.goto)));
+document.querySelectorAll('.add-config').forEach(b=>b.addEventListener('click',()=>{const kind=b.dataset.open;navigate(kind);document.querySelector(`#${kind}Editor`).hidden=false;document.querySelector(`[data-show-form="${kind}"]`).hidden=true}));
+document.querySelectorAll('[data-show-form]').forEach(b=>b.addEventListener('click',()=>{document.querySelector(`#${b.dataset.showForm}Editor`).hidden=false;b.hidden=true}));
+document.querySelectorAll('.cancel-form').forEach(b=>b.addEventListener('click',()=>{const editor=b.closest('.config-form-card');editor.hidden=true;document.querySelector(`[data-show-form="${editor.id.replace('Editor','')}"]`).hidden=false}));
+document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>{authMethod=b.dataset.auth;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));document.querySelector('#passwordField').hidden=authMethod!=='password';document.querySelector('#keyField').hidden=authMethod!=='private_key'}));
+document.querySelector('#inboundForm').addEventListener('submit',async e=>{e.preventDefault();const d=new FormData(e.currentTarget),item={id:crypto.randomUUID(),name:d.get('name').trim(),address:d.get('address').trim(),port:Number(d.get('port')),route:DEFAULT_ROUTE.id,enabled:true};inbounds.push(item);persist();e.currentTarget.reset();document.querySelector('#inboundEditor').hidden=true;document.querySelector('[data-show-form="inbound"]').hidden=false;renderConfigs();await syncInboundRuntime(item);await logUIEvent('inbound_created')});
+document.querySelector('#outboundForm').addEventListener('submit',async e=>{e.preventDefault();const d=new FormData(e.currentTarget);outbounds.push({id:crypto.randomUUID(),name:d.get('name').trim(),host:d.get('host').trim(),port:Number(d.get('port')),username:d.get('username').trim(),authMethod});persist();e.currentTarget.reset();document.querySelector('#outboundEditor').hidden=true;document.querySelector('[data-show-form="outbound"]').hidden=false;authMethod='password';document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.auth==='password'));document.querySelector('#passwordField').hidden=false;document.querySelector('#keyField').hidden=true;renderConfigs();await logUIEvent('outbound_created')});
+document.querySelector('#clearLogs').addEventListener('click',async()=>{await UIService.ClearLogs();await loadLogs(true);await loadLogSettings()});
+document.querySelector('#trafficBack').addEventListener('click',()=>navigate('traffic'));
+document.querySelector('#logSettingsForm').addEventListener('submit',async e=>{e.preventDefault();const x=await UIService.SetLogCapacity(Number(new FormData(e.currentTarget).get('capacity')));document.querySelector('#retentionSummary').textContent=`${x.count} of ${x.capacity} entries currently retained in memory.`});
+async function loadTrafficSettings(){try{const x=await UIService.GetTrafficSettings();document.querySelector('#trafficCapacity').value=String(x.capacity);document.querySelector('#trafficRetentionSummary').textContent=`${x.count} of ${x.capacity} connection entries currently retained.`}catch(error){document.querySelector('#trafficRetentionSummary').textContent=`Could not load traffic settings: ${String(error)}`}}
+document.querySelector('#trafficSettingsForm').addEventListener('submit',async e=>{e.preventDefault();const selected=Number(new FormData(e.currentTarget).get('capacity'));const x=await UIService.SetTrafficCapacity(selected);localStorage.setItem('vpn.trafficCapacity',String(x.capacity));document.querySelector('#trafficCapacity').value=String(x.capacity);document.querySelector('#trafficRetentionSummary').textContent=`${x.count} of ${x.capacity} connection entries currently retained.`});
+async function initializeTrafficCapacity(){const saved=Number(localStorage.getItem('vpn.trafficCapacity'));if(Number.isFinite(saved)&&saved>=100&&saved<=10000){try{await UIService.SetTrafficCapacity(saved)}catch(error){console.error('Could not apply traffic history capacity',error)}}}
+async function loadSystemProxyStatus(){await updateSystemProxySelection();renderConfigs()}
+renderConfigs();initializeLogCursor();loadSystemProxyStatus();initializeTrafficCapacity().finally(()=>{for(const item of inbounds)if(item.enabled!==false)syncInboundRuntime(item)});setInterval(()=>{loadLogs();if(activePage==='traffic'||activePage==='traffic-details')loadTraffic()},1500);

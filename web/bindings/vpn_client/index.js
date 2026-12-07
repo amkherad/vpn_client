@@ -23,6 +23,10 @@ import * as $models from "./models.js";
  */
 
 /**
+ * @typedef {$models.SystemProxyStatus} SystemProxyStatus
+ */
+
+/**
  * TunnelConfig contains transient credentials. Implementations must not persist secrets.
  * @typedef {$models.TunnelConfig} TunnelConfig
  */

@@ -14,6 +14,13 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "/wails
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
+import * as proxy$0 from "./proxy/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as routing$0 from "./routing/models.js";
+
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
 import * as $models from "./models.js";
 
 /**
@@ -61,9 +68,72 @@ export function GetState() {
 }
 
 /**
+ * @returns {$CancellablePromise<$models.SystemProxyStatus>}
+ */
+export function GetSystemProxyStatus() {
+    return $Call.ByID(3989426374);
+}
+
+/**
+ * @returns {$CancellablePromise<routing$0.ConnectionSnapshot[] | null>}
+ */
+export function GetTrafficConnections() {
+    return $Call.ByID(317634899);
+}
+
+/**
+ * @returns {$CancellablePromise<proxy$0.TrafficSettings>}
+ */
+export function GetTrafficSettings() {
+    return $Call.ByID(596431907);
+}
+
+/**
+ * LogUIEvent records a known frontend action without accepting arbitrary user
+ * values, which could accidentally include credentials or other sensitive data.
+ * @param {string} event
+ * @returns {$CancellablePromise<void>}
+ */
+export function LogUIEvent(event) {
+    return $Call.ByID(2956976771, event);
+}
+
+/**
+ * @returns {$CancellablePromise<$models.SystemProxyStatus>}
+ */
+export function RestoreSystemProxy() {
+    return $Call.ByID(1022084526);
+}
+
+/**
+ * @param {proxy$0.HTTPInboundConfig} config
+ * @param {boolean} enabled
+ * @returns {$CancellablePromise<proxy$0.InboundRuntimeStatus>}
+ */
+export function SetHTTPInbound(config, enabled) {
+    return $Call.ByID(1789479914, config, enabled);
+}
+
+/**
  * @param {number} capacity
  * @returns {$CancellablePromise<$models.LogSettings>}
  */
 export function SetLogCapacity(capacity) {
     return $Call.ByID(3173655097, capacity);
+}
+
+/**
+ * @param {proxy$0.HTTPInboundConfig} config
+ * @returns {$CancellablePromise<$models.SystemProxyStatus>}
+ */
+export function SetSystemProxy(config) {
+    return $Call.ByID(1884666584, config);
+}
+
+/**
+ * @param {number} capacity
+ * @returns {$CancellablePromise<proxy$0.TrafficSettings>}
+ */
+export function SetTrafficCapacity(capacity) {
+    return $Call.ByID(3848937942, capacity);
 }

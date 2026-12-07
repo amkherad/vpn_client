@@ -24,6 +24,9 @@ Use this project guidance when extending the VPN client.
 - `UnavailableTunnelProvider` intentionally reports that SSH and HTTP proxy support are not implemented.
 - Credentials are submitted transiently and cleared from the form after the response.
 - `LogBuffer` is a bounded rotating in-memory store; the Logs screen reads entries incrementally.
+- Traffic snapshots expose a normalized destination-host identifier for stream proxy sessions. The monitor groups by traffic type and identifier; its configurable session-history count is independent of the router's relay copy-buffer size.
+- HTTP proxy lifecycle code is in `proxy/`; platform system-proxy adapters are in `proxy/systemproxy/`.
+- The transport-neutral stream routing core lives in `routing/`; it must not import HTTP, SSH, Wails, or packet VPN implementations.
 
 ## Near-term implementation order
 
@@ -32,3 +35,11 @@ Use this project guidance when extending the VPN client.
 3. Implement SSH password and private-key authentication behind the provider boundary.
 4. Add configuration validation and lifecycle error reporting without exposing secrets.
 5. Add platform adapters only for OS-specific features such as launch-on-login, tray controls, or system proxy settings.
+
+## Routing core rules
+
+- Implement future transports through `StreamInbound` and `StreamOutbound`; keep route selection independent of transport details.
+- Keep packet interfaces separate from `net.Conn` stream routing.
+- Preserve inbound ownership and close each accepted connection exactly once through the router session lifecycle.
+- Keep selector and dial failures local to a session and reject that connection without stopping the inbound.
+- Keep shutdown ordered: inbound first, drain/force-close sessions, then outbounds.
