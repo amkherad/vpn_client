@@ -1,0 +1,34 @@
+# VPN client development
+
+Use this project guidance when extending the VPN client.
+
+## Required design rules
+
+- Read `docs/intent.md`, `docs/architecture.md`, and relevant ADRs before changing boundaries or product scope.
+- Keep user interface and platform APIs out of protocol/domain logic.
+- Keep SSH and local HTTP proxy as replaceable components behind interfaces.
+- Never persist or log passwords/private key data. Preferences may contain non-secret connection labels and settings only.
+- Use the shared structured `slog` logger for diagnostics; do not create ad hoc unbounded log collections or log raw tunnel configuration.
+- Keep log records bounded and avoid storing arbitrary attributes that may contain secrets.
+- Keep Windows GUI builds on the `windowsgui` subsystem; expose console output only through the `--console` option.
+- Never report connected until SSH forwarding and the local proxy are both live and usable.
+- Use Wails-generated bindings for frontend-to-Go calls; do not add a local HTTP API for frontend actions.
+- Regenerate bindings with `wails3 generate bindings -d web/bindings -b -i ./...` after changing bound service methods or models.
+- Update intent/architecture and add an ADR when a lasting architecture decision changes.
+
+## Current implementation facts
+
+- The GUI is embedded static HTML/CSS/JavaScript under `web/` and hosted in a Wails desktop window.
+- `UIService` is the Wails binding adapter for UI actions.
+- `App` owns the lifecycle snapshot and calls `TunnelProvider`.
+- `UnavailableTunnelProvider` intentionally reports that SSH and HTTP proxy support are not implemented.
+- Credentials are submitted transiently and cleared from the form after the response.
+- `LogBuffer` is a bounded rotating in-memory store; the Logs screen reads entries incrementally.
+
+## Near-term implementation order
+
+1. Define provider lifetime, cancellation, repeated start/stop, and shutdown semantics.
+2. Implement and independently validate the local HTTP proxy listener.
+3. Implement SSH password and private-key authentication behind the provider boundary.
+4. Add configuration validation and lifecycle error reporting without exposing secrets.
+5. Add platform adapters only for OS-specific features such as launch-on-login, tray controls, or system proxy settings.

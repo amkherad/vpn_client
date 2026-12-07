@@ -1,0 +1,13 @@
+version: '3'
+
+tasks:
+  build:
+    summary: Build the VPN Client desktop application
+    cmds:
+      - go build {{if eq OS "windows"}}-ldflags="-H=windowsgui"{{end}} -o vpn_client{{if eq OS "windows"}}.exe{{end}} .
+
+  run:
+    summary: Build and run the VPN Client desktop application
+    cmds:
+      - task: build
+      - '{{if eq OS "windows"}}.\vpn_client.exe{{else}}./vpn_client{{end}}'

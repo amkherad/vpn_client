@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VPN Client</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="shell">
+    <nav class="sidebar" aria-label="Main navigation">
+      <div class="brand-mark" aria-label="VPN Client">V</div>
+      <div class="nav-items">
+        <button class="nav-button active" type="button" data-page="home" aria-label="Home" title="Home">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg>
+        </button>
+        <button class="nav-button" type="button" data-page="logs" aria-label="Logs" title="Logs">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"/></svg>
+        </button>
+        <button class="nav-button" type="button" data-page="settings" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z"/><path d="m19.4 13.5 1.1.9-1.5 2.6-1.4-.5a7.7 7.7 0 0 1-1.5.9l-.3 1.5h-3l-.3-1.5a7.7 7.7 0 0 1-1.5-.9l-1.4.5-1.5-2.6 1.1-.9a7 7 0 0 1 0-1.8l-1.1-.9 1.5-2.6 1.4.5a7.7 7.7 0 0 1 1.5-.9l.3-1.5h3l.3 1.5a7.7 7.7 0 0 1 1.5.9l1.4-.5 1.5 2.6-1.1.9a7 7 0 0 1 0 1.8z" transform="translate(-1 -1)"/></svg>
+        </button>
+      </div>
+      <div class="sidebar-bottom"><span class="sidebar-version">0.1</span></div>
+    </nav>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div><p class="eyebrow">VPN CLIENT</p><h1 id="pageTitle">Home</h1></div>
+        <div class="status" id="status"><span class="dot"></span><span id="statusText">Loading...</span></div>
+      </header>
+
+      <section class="page" id="page-home" aria-labelledby="pageTitle">
+        <section class="hero">
+          <div><p class="eyebrow">PRIVATE CONNECTION</p><h2>Your route, under your control.</h2>
+            <p class="muted">Connect through an SSH server and use its secure route for your traffic.</p></div>
+          <div class="hero-icon" aria-hidden="true"><svg viewBox="0 0 64 64"><path d="M32 5 9 14v16c0 15 9.8 24.8 23 30 13.2-5.2 23-15 23-30V14L32 5Z"/><path d="M23 31v-5a9 9 0 0 1 18 0v5M20 31h24v17H20z"/></svg></div>
+        </section>
+
+        <div class="layout">
+          <section class="card form-card">
+            <div class="section-head"><div><p class="eyebrow">SERVER DETAILS</p><h3>SSH connection</h3></div><span class="step">01</span></div>
+            <form id="connectionForm">
+              <div class="grid two">
+                <label>Server address<input name="host" placeholder="ssh.example.com" autocomplete="url" required></label>
+                <label>Port<input name="port" type="number" value="22" min="1" max="65535" required></label>
+              </div>
+              <label>Username<input name="username" placeholder="your-ssh-user" autocomplete="username" required></label>
+              <div class="auth-heading"><span>Authentication</span><span class="quiet">Choose one method</span></div>
+              <div class="tabs" role="tablist"><button type="button" class="tab active" data-auth="password">Password</button><button type="button" class="tab" data-auth="private_key">Private key</button></div>
+              <label id="passwordField">SSH password<input name="password" type="password" autocomplete="current-password" placeholder="Enter password"></label>
+              <label id="keyField" hidden>Private key<textarea name="private_key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+              <p class="security-note"><span aria-hidden="true">▣</span> Credentials stay in memory for this session and are never saved.</p>
+              <div class="actions"><button class="button primary" id="connectButton" type="submit"><span>Connect</span><span aria-hidden="true">→</span></button><button class="button secondary" id="disconnectButton" type="button" disabled>Disconnect</button></div>
+            </form>
+          </section>
+          <aside class="side-column">
+            <section class="card state-card"><div class="section-head"><div><p class="eyebrow">TUNNEL STATUS</p><h3 id="stateTitle">Idle</h3></div><span class="pulse" id="pulse"></span></div><p class="state-message" id="stateMessage">Enter SSH details to prepare a tunnel.</p><div class="divider"></div><div class="detail-row"><span>Local HTTP proxy</span><strong id="proxyAddress">Not active</strong></div><div class="detail-row"><span>Protocol</span><strong>SSH</strong></div></section>
+            <section class="card note-card"><span class="note-icon">✦</span><div><h4>Built for your privacy</h4><p>Your SSH credentials are only used to establish a connection. They are not written to disk.</p></div></section>
+            <p class="footer-note">Transport and proxy support are under development.</p>
+          </aside>
+        </div>
+      </section>
+
+      <section class="page" id="page-logs" aria-labelledby="pageTitle" hidden>
+        <div class="page-intro"><div><p class="eyebrow">ACTIVITY</p><h2>Application logs</h2><p class="muted">Recent events from the VPN client, newest entries at the bottom.</p></div><button class="button secondary" id="clearLogs" type="button">Clear logs</button></div>
+        <section class="card logs-card" aria-live="polite">
+          <div class="logs-toolbar"><span class="live-indicator"><i></i> LIVE</span><span id="logCount">Waiting for events</span></div>
+          <div class="log-list" id="logList"></div>
+          <div class="empty-logs" id="emptyLogs">No log entries yet.</div>
+        </section>
+      </section>
+
+      <section class="page" id="page-settings" aria-labelledby="pageTitle" hidden>
+        <div class="page-intro"><div><p class="eyebrow">PREFERENCES</p><h2>Settings</h2><p class="muted">Control local diagnostics and application behavior.</p></div></div>
+        <div class="settings-grid">
+          <section class="card setting-card">
+            <div class="section-head"><div><p class="eyebrow">DIAGNOSTICS</p><h3>Log retention</h3></div><span class="setting-icon">≋</span></div>
+            <p class="setting-description">Keep recent log entries in a rotating in-memory buffer. Older entries are removed automatically.</p>
+            <form id="logSettingsForm" class="setting-form">
+              <label for="logCapacity">Maximum entries</label>
+              <div class="setting-control"><select id="logCapacity" name="capacity"><option value="250">250 entries</option><option value="1000">1,000 entries</option><option value="2500">2,500 entries</option><option value="5000">5,000 entries</option></select><button class="button primary compact" type="submit">Apply</button></div>
+              <p class="setting-footnote" id="retentionSummary">Loading log settings...</p>
+            </form>
+          </section>
+          <section class="card setting-card">
+            <div class="section-head"><div><p class="eyebrow">CONSOLE</p><h3>Diagnostic console</h3></div><span class="setting-icon">⌘</span></div>
+            <p class="setting-description">The console window is hidden by default. Start the app with this argument to open a console and mirror logs there:</p>
+            <code class="command-chip">vpn_client --console</code>
+            <p class="setting-footnote">Console output is enabled for this launch only.</p>
+          </section>
+          <section class="card setting-card about-card">
+            <div class="section-head"><div><p class="eyebrow">ABOUT</p><h3>VPN Client</h3></div><span class="step">0.1.0</span></div>
+            <div class="detail-row"><span>Interface</span><strong>Wails desktop app</strong></div>
+            <div class="detail-row"><span>First protocol</span><strong>SSH tunnel (in development)</strong></div>
+          </section>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
