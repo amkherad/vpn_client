@@ -320,7 +320,6 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 		Inbound:         inbound,
 		Outbounds:       outbounds,
 		Selector:        routing.FixedRouteSelector{OutboundID: selectorID},
-		MaxConnections:  128,
 		ShutdownTimeout: 5 * time.Second,
 		OnConnection:    m.observeTraffic,
 	}, m.logger)

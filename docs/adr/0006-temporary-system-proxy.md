@@ -10,7 +10,7 @@ Users need a way to send desktop HTTP and HTTPS traffic through a configured inb
 
 ## Decision
 
-Add a platform-neutral `proxy/systemproxy.Controller` with native adapters. The UI service owns one controller, captures the original settings on its first assignment, allows the selected inbound to change while retaining that baseline, and restores the baseline when the user clears the selection, stops that inbound, or the service closes. A wildcard listener address maps to loopback for local desktop proxy clients.
+Add a platform-neutral `inbound/proxy/systemproxy.Controller` with native adapters. The UI service owns one controller, captures the original settings on its first assignment, allows the selected inbound to change while retaining that baseline, and restores the baseline when the user clears the selection, stops that inbound, or the service closes. A wildcard listener address maps to loopback for local desktop proxy clients.
 
 The Windows adapter updates the current user's Internet Settings and notifies WinINet. The macOS adapter uses `networksetup` for network services. The Linux adapter uses GNOME `gsettings`; other Linux desktop environments may not expose compatible settings and report an error.
 

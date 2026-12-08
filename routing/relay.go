@@ -11,6 +11,8 @@ import (
 
 const DefaultCopyBufferSize = 32 * 1024
 
+var relayBuffers = sync.Pool{New: func() any { return make([]byte, DefaultCopyBufferSize) }}
+
 type CloseWriter interface {
 	CloseWrite() error
 }
@@ -73,7 +75,9 @@ func (p *connectionPair) Close() {
 	})
 }
 
-// Relay copies bytes in both directions with bounded memory. When a connection
+// Relay copies bytes in both directions with reusable, per-direction buffers.
+// Buffers are borrowed only while copying and returned to a pool afterward.
+// When a connection
 // supports CloseWrite, EOF is propagated as a half-close and the reverse copy
 // may finish normally. If it does not, Relay closes both sides on EOF to avoid
 // leaving a copy goroutine blocked forever; that fallback may end reverse traffic.
@@ -98,7 +102,17 @@ func relayPairWithActivity(ctx context.Context, pair *connectionPair, right net.
 
 	results := make(chan relayResult, 2)
 	copyDirection := func(dst, src net.Conn, upload bool) {
-		buffer := make([]byte, bufferSize)
+		buffer := relayBuffers.Get().([]byte)
+		if cap(buffer) < bufferSize {
+			buffer = make([]byte, bufferSize)
+		} else {
+			buffer = buffer[:bufferSize]
+		}
+		defer func() {
+			if cap(buffer) <= 256*1024 {
+				relayBuffers.Put(buffer[:cap(buffer)])
+			}
+		}()
 		writer := relayWriter{dst: dst, onWrite: func(n int) {
 			if onActivity == nil {
 				return

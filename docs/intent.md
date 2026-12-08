@@ -22,7 +22,7 @@ Shadowsocks is available as a selectable stream outbound alongside SSH, WireGuar
 - Keep OS-specific behavior behind narrow adapters.
 - Never persist passwords or private key material. The current UI clears credentials after submission; future secret storage requires a separately reviewed design.
 - Persist non-secret inbound, outbound, and named route settings in webview local storage. DefaultRoute means the normal system network path and does not involve an outbound tunnel.
-- Keep route priorities within -100000..100000 and make the highest-priority overlapping route the only active route.
+- Keep route priorities within -100000..100000. A route may target one inbound or all inbounds; among enabled matching routes, the highest priority wins and ties go to the route created first.
 - Use dedicated add/edit pages with a back button to the related list instead of inline forms.
 - Default to the dark theme; keep navigation icon-only and text selection disabled except in log entries.
 - Use compact layouts for traffic and network usage views. Resolve client process information only when the user asks to view it and cache the result.

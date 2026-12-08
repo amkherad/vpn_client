@@ -32,7 +32,7 @@ type RouterConfig struct {
 	Inbound         StreamInbound
 	Outbounds       []StreamOutbound
 	Selector        RouteSelector
-	MaxConnections  int
+	MaxConnections  int // Optional admission limit; zero allows connections until system resources are exhausted.
 	CopyBufferSize  int
 	ShutdownTimeout time.Duration
 	OnConnection    ConnectionObserver
@@ -95,11 +95,8 @@ func NewRouter(config RouterConfig, logger *slog.Logger) (*Router, error) {
 	if config.Selector == nil {
 		return nil, fmt.Errorf("%w: route selector is required", ErrInvalidConfig)
 	}
-	if config.MaxConnections == 0 {
-		config.MaxConnections = 64
-	}
-	if config.MaxConnections < 1 {
-		return nil, fmt.Errorf("%w: max connections must be positive", ErrInvalidConfig)
+	if config.MaxConnections < 0 {
+		return nil, fmt.Errorf("%w: max connections must not be negative", ErrInvalidConfig)
 	}
 	if config.CopyBufferSize == 0 {
 		config.CopyBufferSize = DefaultCopyBufferSize
@@ -158,10 +155,17 @@ func NewRouter(config RouterConfig, logger *slog.Logger) (*Router, error) {
 		outbound:     outbounds,
 		outOrder:     outOrder,
 		active:       make(map[uint64]*session),
-		capacity:     make(chan struct{}, config.MaxConnections),
+		capacity:     makeCapacity(config.MaxConnections),
 		sessionsIdle: idle,
 		closeOut:     closeOut,
 	}, nil
+}
+
+func makeCapacity(maxConnections int) chan struct{} {
+	if maxConnections == 0 {
+		return nil
+	}
+	return make(chan struct{}, maxConnections)
 }
 
 // Start initializes outbounds before the inbound. It returns once the inbound
@@ -381,7 +385,7 @@ func (r *Router) handleInbound(ctx context.Context, inbound InboundConnection) {
 	}
 	current, rejection, err := r.registerSession(ctx, inbound)
 	if err != nil {
-		r.logger.Warn("inbound connection rejected", "reason", rejection.Code, "error", err)
+		r.logger.Warn("inbound connection rejected", "reason", rejection.Code, "error", err, "active_connections", r.ActiveConnections(), "max_connections", cap(r.capacity))
 		r.rejectAndClose(inbound, rejection)
 		return
 	}
@@ -398,11 +402,13 @@ func (r *Router) registerSession(parent context.Context, inbound InboundConnecti
 		r.mu.Unlock()
 		return nil, Rejection{Code: RejectShuttingDown, Message: "router is shutting down"}, errors.New("router is not accepting connections")
 	}
-	select {
-	case r.capacity <- struct{}{}:
-	default:
-		r.mu.Unlock()
-		return nil, Rejection{Code: RejectOverloaded, Message: "router connection limit reached"}, errors.New("maximum concurrent connections reached")
+	if r.capacity != nil {
+		select {
+		case r.capacity <- struct{}{}:
+		default:
+			r.mu.Unlock()
+			return nil, Rejection{Code: RejectOverloaded, Message: "router connection limit reached"}, errors.New("maximum concurrent connections reached")
+		}
 	}
 	if len(r.active) == 0 {
 		r.sessionsIdle = make(chan struct{})
@@ -455,7 +461,9 @@ func (r *Router) runSession(current *session, inbound InboundConnection) {
 		}
 		r.mu.Lock()
 		delete(r.active, current.id)
-		<-r.capacity
+		if r.capacity != nil {
+			<-r.capacity
+		}
 		remaining := len(r.active)
 		if remaining == 0 {
 			close(r.sessionsIdle)

@@ -10,18 +10,18 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"vpn_client/inbound/proxy"
+	"vpn_client/inbound/proxy/systemproxy"
 	ikev2outbound "vpn_client/outbound/ikev2"
 	ovpnoutbound "vpn_client/outbound/openvpn"
 	ssoutbound "vpn_client/outbound/shadowsocks"
 	sshoutbound "vpn_client/outbound/ssh"
 	vlessrealityoutbound "vpn_client/outbound/vlessreality"
 	wgoutbound "vpn_client/outbound/wireguard"
-	"vpn_client/proxy"
-	"vpn_client/proxy/systemproxy"
 	"vpn_client/routing"
 	"vpn_client/routing/direct"
+	"vpn_client/routing/trafficprocess"
 	"vpn_client/startup"
-	"vpn_client/trafficprocess"
 )
 
 // UIService exposes the tunnel lifecycle to the Wails frontend.
