@@ -12,8 +12,10 @@ require (
 	github.com/wailsapp/wails/v3 v3.0.0
 	github.com/xtls/xray-core v1.260327.0
 	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
+	gvisor.dev/gvisor v0.0.0-20260603223238-3694902083d5
 )
 
 require (
@@ -45,7 +47,6 @@ require (
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f // indirect
 	golang.org/x/mod v0.42.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
@@ -53,7 +54,6 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	google.golang.org/grpc v1.80.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
-	gvisor.dev/gvisor v0.0.0-20260603223238-3694902083d5 // indirect
 	layeh.com/radius v0.0.0-20231213012653-1006025d24f8 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 )

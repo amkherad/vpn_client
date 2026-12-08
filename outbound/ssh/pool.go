@@ -3,8 +3,10 @@ package sshoutbound
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -437,6 +439,95 @@ func (p *Pool) Dial(ctx context.Context, request routing.DialRequest) (net.Conn,
 		return nil, fmt.Errorf("all available SSH connections failed to open %s: %w", addr, errors.Join(dialErrors...))
 	}
 	return nil, errors.New("no healthy SSH connection is available")
+}
+
+// OpenTunnelChannel opens OpenSSH's layer-3 tun@openssh.com channel on the
+// healthiest active SSH transport. The returned channel carries complete IP
+// packets using OpenSSH's packet framing. unit may be -1 to let the server
+// choose an interface number.
+func (p *Pool) OpenTunnelChannel(ctx context.Context, unit int) (io.ReadWriteCloser, error) {
+	if ctx == nil {
+		return nil, errors.New("SSH tunnel context is required")
+	}
+	if unit < -1 || unit > 0x7fffffff {
+		return nil, errors.New("SSH tunnel unit must be -1 or between 0 and 2147483647")
+	}
+	var candidates []*slot
+	p.mu.Lock()
+	for _, candidate := range p.slots {
+		if candidate.healthy.Load() {
+			candidates = append(candidates, candidate)
+		}
+	}
+	p.mu.Unlock()
+	if len(candidates) == 0 {
+		return nil, errors.New("no healthy SSH connection is available for packet tunnel")
+	}
+	channelData := make([]byte, 8)
+	binary.BigEndian.PutUint32(channelData[0:4], 1) // SSH_TUNMODE_POINTTOPOINT
+	if unit < 0 {
+		unit = 0x7fffffff
+	}
+	binary.BigEndian.PutUint32(channelData[4:8], uint32(unit))
+	var failures []error
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		result := make(chan struct {
+			channel ssh.Channel
+			err     error
+		}, 1)
+		go func(s *slot) {
+			channel, requests, err := s.client.OpenChannel("tun@openssh.com", channelData)
+			if err == nil {
+				go ssh.DiscardRequests(requests)
+			}
+			result <- struct {
+				channel ssh.Channel
+				err     error
+			}{channel, err}
+		}(candidate)
+		select {
+		case opened := <-result:
+			if opened.err == nil {
+				if ctx.Err() != nil || !candidate.healthy.Load() {
+					_ = opened.channel.Close()
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					failures = append(failures, errors.New("SSH transport became unhealthy while opening packet tunnel"))
+					continue
+				}
+				candidate.active.Add(1)
+				return &trackedTunnel{ReadWriteCloser: opened.channel, release: func() { candidate.active.Add(-1) }}, nil
+			}
+			failures = append(failures, fmt.Errorf("open tun@openssh.com on SSH transport %q: %w", p.cfg.ID, opened.err))
+		case <-candidate.dead:
+			failures = append(failures, errors.New("SSH transport became unhealthy while opening packet tunnel"))
+		case <-ctx.Done():
+			go func() {
+				opened := <-result
+				if opened.channel != nil {
+					_ = opened.channel.Close()
+				}
+			}()
+			return nil, ctx.Err()
+		}
+	}
+	return nil, fmt.Errorf("could not open OpenSSH packet tunnel: %w", errors.Join(failures...))
+}
+
+type trackedTunnel struct {
+	io.ReadWriteCloser
+	once    sync.Once
+	release func()
+}
+
+func (c *trackedTunnel) Close() error {
+	err := c.ReadWriteCloser.Close()
+	c.once.Do(c.release)
+	return err
 }
 
 type trackedConn struct {

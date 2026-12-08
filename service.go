@@ -80,6 +80,7 @@ type WireGuardOutboundRequest struct {
 type OpenVPNOutboundRequest struct {
 	ID          string   `json:"id"`
 	ProfilePath string   `json:"profilePath"`
+	ProfileText string   `json:"profileText"`
 	Username    string   `json:"username"`
 	Password    string   `json:"password"`
 	DNS         []string `json:"dns"`
@@ -359,7 +360,7 @@ func (s *UIService) StartOpenVPNOutbound(request OpenVPNOutboundRequest) (ovpnou
 		}
 		delete(s.openVPNOutbounds, id)
 	}
-	outbound, err := ovpnoutbound.New(ovpnoutbound.Config{ID: request.ID, ProfilePath: request.ProfilePath, Username: request.Username, Password: request.Password, DNS: request.DNS}, s.logger)
+	outbound, err := ovpnoutbound.New(ovpnoutbound.Config{ID: request.ID, ProfilePath: request.ProfilePath, ProfileText: request.ProfileText, Username: request.Username, Password: request.Password, DNS: request.DNS}, s.logger)
 	if err != nil {
 		s.logger.Warn("OpenVPN outbound configuration rejected", "outbound_id", id, "error", err)
 		return ovpnoutbound.Status{}, err

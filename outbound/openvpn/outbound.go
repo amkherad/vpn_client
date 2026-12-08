@@ -34,6 +34,7 @@ const (
 type Config struct {
 	ID          string
 	ProfilePath string
+	ProfileText string
 	Username    string
 	Password    string
 	DNS         []string
@@ -82,8 +83,8 @@ func New(config Config, logger *slog.Logger) (*Outbound, error) {
 	if config.ID == "" {
 		return nil, errors.New("OpenVPN outbound ID is required")
 	}
-	if config.ProfilePath == "" {
-		return nil, errors.New("OpenVPN profile path is required")
+	if config.ProfilePath == "" && strings.TrimSpace(config.ProfileText) == "" {
+		return nil, errors.New("OpenVPN configuration is required")
 	}
 	for _, server := range config.DNS {
 		if _, err := netip.ParseAddr(strings.TrimSpace(server)); err != nil {
@@ -118,16 +119,24 @@ func (o *Outbound) Start(ctx context.Context) error {
 		return err
 	}
 
-	profile, err := ovpn.ParseFile(o.cfg.ProfilePath, &ovpn.ParseOptions{
+	parseOptions := &ovpn.ParseOptions{
 		Username:   o.cfg.Username,
 		Password:   o.cfg.Password,
 		AllRemotes: true,
+		InlineOnly: o.cfg.ProfileText != "",
 		Warn: func(line int, directive, reason string) {
 			o.logger.Warn("OpenVPN profile directive ignored", "line", line, "directive", directive, "reason", reason)
 		},
-	})
+	}
+	var profile *ovpn.Parsed
+	var err error
+	if o.cfg.ProfileText != "" {
+		profile, err = ovpn.Parse(strings.NewReader(o.cfg.ProfileText), parseOptions)
+	} else {
+		profile, err = ovpn.ParseFile(o.cfg.ProfilePath, parseOptions)
+	}
 	if err != nil {
-		return fmt.Errorf("parse OpenVPN profile %q: %w", o.cfg.ProfilePath, err)
+		return fmt.Errorf("parse OpenVPN configuration: %w", err)
 	}
 	profile.Config.Logger = o.logger
 	profile.Config.AutoReconnect = true

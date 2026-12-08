@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"vpn_client/routing"
+	"vpn_client/routing/rules"
 )
 
 func TestInboundRuntimeUsesDefaultRouteForHTTPConnect(t *testing.T) {
@@ -103,6 +106,84 @@ func TestInboundRuntimeStartsSSHRouteAndRejectsUntilOutboundIsRegistered(t *test
 	}
 	if response.StatusCode != http.StatusBadGateway {
 		t.Fatalf("CONNECT status = %s", response.Status)
+	}
+}
+
+type testRouteOutbound struct{ target string }
+
+func (*testRouteOutbound) ID() string                  { return "filtered-outbound" }
+func (*testRouteOutbound) Start(context.Context) error { return nil }
+func (*testRouteOutbound) Close() error                { return nil }
+func (o *testRouteOutbound) Dial(ctx context.Context, _ routing.DialRequest) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, "tcp", o.target)
+}
+
+func TestInboundRuntimeRoutesOnlyMatchingDestinationFilters(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	targetDone := make(chan struct{})
+	go func() {
+		defer close(targetDone)
+		connection, acceptErr := target.Accept()
+		if acceptErr == nil {
+			_, _ = io.Copy(io.Discard, connection)
+			_ = connection.Close()
+		}
+	}()
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := NewInboundRuntime(nil)
+	defer runtime.Close()
+	if err := runtime.RegisterOutbound("filtered-outbound", &testRouteOutbound{target: target.Addr().String()}); err != nil {
+		t.Fatal(err)
+	}
+	config := HTTPInboundConfig{
+		ID: "proxy-a", Address: "127.0.0.1", Port: port, Route: "default-route",
+		Routes: []rules.Route{{ID: "google", InboundID: "proxy-a", OutboundID: "filtered-outbound", Priority: 10, Enabled: true, Filters: []rules.FilterSpec{{Type: rules.FilterDomain, Value: "google.com"}}}},
+	}
+	status, err := runtime.Set(context.Background(), config, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", status.Address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "CONNECT mail.google.com:443 HTTP/1.1\r\nHost: mail.google.com:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %s", response.Status)
+	}
+	matched := false
+	for _, snapshot := range runtime.Traffic() {
+		if snapshot.Destination.Host == "mail.google.com" {
+			if snapshot.OutboundID != "filtered-outbound" {
+				t.Fatalf("selected outbound = %q, want filter route", snapshot.OutboundID)
+			}
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		t.Fatal("matching route traffic snapshot was not observed")
+	}
+	_ = conn.Close()
+	select {
+	case <-targetDone:
+	case <-time.After(time.Second):
+		t.Fatal("filtered outbound target did not close")
 	}
 }
 

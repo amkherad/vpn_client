@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -14,13 +15,15 @@ import (
 	"vpn_client/routing"
 	"vpn_client/routing/direct"
 	"vpn_client/routing/httpconnect"
+	"vpn_client/routing/rules"
 )
 
 type HTTPInboundConfig struct {
-	ID      string `json:"id"`
-	Address string `json:"address"`
-	Port    uint16 `json:"port"`
-	Route   string `json:"route"`
+	ID      string        `json:"id"`
+	Address string        `json:"address"`
+	Port    uint16        `json:"port"`
+	Route   string        `json:"route"`
+	Routes  []rules.Route `json:"routes,omitempty"`
 }
 
 type InboundRuntimeStatus struct {
@@ -31,6 +34,7 @@ type InboundRuntimeStatus struct {
 type runningInbound struct {
 	address string
 	route   string
+	routes  []rules.Route
 	router  *routing.Router
 }
 
@@ -299,7 +303,7 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 	if route == "" || route == "default-route" {
 		route = direct.OutboundID
 	}
-	if exists && current.address == address && current.route == route {
+	if exists && current.address == address && current.route == route && reflect.DeepEqual(current.routes, config.Routes) {
 		return InboundRuntimeStatus{Listening: true, Address: address}, nil
 	}
 	if exists {
@@ -312,14 +316,44 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 	inbound := httpconnect.New("http-connect:"+config.ID, address)
 	outbounds := []routing.StreamOutbound{direct.New()}
 	selectorID := direct.OutboundID
-	if route != direct.OutboundID {
-		outbounds = append(outbounds, &managedOutbound{id: route, runtime: m})
-		selectorID = route
+	seenOutbounds := map[string]struct{}{direct.OutboundID: {}}
+	addManagedOutbound := func(id string) {
+		if id == "" || id == direct.OutboundID {
+			return
+		}
+		if _, exists := seenOutbounds[id]; exists {
+			return
+		}
+		seenOutbounds[id] = struct{}{}
+		outbounds = append(outbounds, &managedOutbound{id: id, runtime: m})
+	}
+	var selector routing.RouteSelector
+	if len(config.Routes) == 0 {
+		if route != direct.OutboundID {
+			addManagedOutbound(route)
+			selectorID = route
+		}
+		selector = routing.FixedRouteSelector{OutboundID: selectorID}
+	} else {
+		compiledRoutes := make([]rules.Route, len(config.Routes))
+		for index, candidate := range config.Routes {
+			compiledRoutes[index] = candidate
+			if candidate.InboundID != "" && candidate.InboundID == config.ID {
+				compiledRoutes[index].InboundID = inbound.ID()
+			}
+			addManagedOutbound(candidate.OutboundID)
+		}
+		routeSelector, err := rules.NewSelector(direct.OutboundID, compiledRoutes, nil)
+		if err != nil {
+			m.logger.Error("HTTP proxy route configuration failed: "+err.Error(), "inbound_id", config.ID, "error", err)
+			return InboundRuntimeStatus{}, err
+		}
+		selector = routeSelector
 	}
 	router, err := routing.NewRouter(routing.RouterConfig{
 		Inbound:         inbound,
 		Outbounds:       outbounds,
-		Selector:        routing.FixedRouteSelector{OutboundID: selectorID},
+		Selector:        selector,
 		ShutdownTimeout: 5 * time.Second,
 		OnConnection:    m.observeTraffic,
 	}, m.logger)
@@ -332,7 +366,7 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 		m.logger.Error("HTTP proxy listener startup failed: "+err.Error(), "inbound_id", config.ID, "address", address, "route", selectorID, "error", err)
 		return InboundRuntimeStatus{}, fmt.Errorf("start HTTP proxy listener: %w", err)
 	}
-	m.active[config.ID] = runningInbound{address: address, route: route, router: router}
+	m.active[config.ID] = runningInbound{address: address, route: route, routes: append([]rules.Route(nil), config.Routes...), router: router}
 	m.logger.Info("HTTP proxy listener started", "inbound_id", config.ID, "address", address, "route", selectorID)
 	return InboundRuntimeStatus{Listening: true, Address: address}, nil
 }
