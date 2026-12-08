@@ -114,6 +114,18 @@
             <code class="command-chip">vpn_client --console</code>
             <p class="setting-footnote">Console output is enabled for this launch only.</p>
           </section>
+          <section class="card setting-card">
+            <div class="section-head"><div><p class="eyebrow">SYSTEM</p><h3>Startup</h3></div><span class="setting-icon">↗</span></div>
+            <p class="setting-description">Open VPN Client automatically when you sign in to this user account.</p>
+            <label class="startup-toggle"><input id="runAtStartup" type="checkbox" disabled><span>Open VPN Client at sign-in</span></label>
+            <p class="setting-footnote" id="startupSettingStatus" role="status">Loading startup setting...</p>
+          </section>
+          <section class="card setting-card">
+            <div class="section-head"><div><p class="eyebrow">WINDOW BEHAVIOR</p><h3>System tray</h3></div><span class="setting-icon">◉</span></div>
+            <p class="setting-description">Keep the application running in the background when its window is closed.</p>
+            <label class="startup-toggle"><input id="trayEnabled" type="checkbox" checked><span>Show the system tray icon</span></label>
+            <p class="setting-footnote" id="traySettingStatus" role="status">When disabled, closing the window exits the application.</p>
+          </section>
           <section class="card setting-card about-card">
             <div class="section-head"><div><p class="eyebrow">ABOUT</p><h3>VPN Client</h3></div><span class="step">0.1.0</span></div>
             <div class="detail-row"><span>Interface</span><strong>Wails desktop app</strong></div>

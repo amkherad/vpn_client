@@ -9,31 +9,47 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wailsapp/wails/v3/pkg/application"
+	ikev2outbound "vpn_client/outbound/ikev2"
+	ovpnoutbound "vpn_client/outbound/openvpn"
+	ssoutbound "vpn_client/outbound/shadowsocks"
 	sshoutbound "vpn_client/outbound/ssh"
+	vlessrealityoutbound "vpn_client/outbound/vlessreality"
 	wgoutbound "vpn_client/outbound/wireguard"
 	"vpn_client/proxy"
 	"vpn_client/proxy/systemproxy"
 	"vpn_client/routing"
 	"vpn_client/routing/direct"
+	"vpn_client/startup"
 	"vpn_client/trafficprocess"
 )
 
 // UIService exposes the tunnel lifecycle to the Wails frontend.
 // Keep methods here small; tunnel behavior belongs in App and TunnelProvider.
 type UIService struct {
-	app             *App
-	logbuf          *LogBuffer
-	logger          *slog.Logger
-	runtime         *proxy.InboundRuntime
-	proxyMu         sync.Mutex
-	proxyController systemproxy.Controller
-	proxyInboundID  string
-	sshMu           sync.Mutex
-	sshPools        map[string]*sshoutbound.Pool
-	wireGuardMu     sync.Mutex
-	wireGuardPools  map[string]*wgoutbound.Outbound
-	processMu       sync.Mutex
-	processCache    map[string]trafficprocess.Info
+	app                   *App
+	logbuf                *LogBuffer
+	logger                *slog.Logger
+	runtime               *proxy.InboundRuntime
+	proxyMu               sync.Mutex
+	proxyController       systemproxy.Controller
+	proxyInboundID        string
+	sshMu                 sync.Mutex
+	sshPools              map[string]*sshoutbound.Pool
+	wireGuardMu           sync.Mutex
+	wireGuardPools        map[string]*wgoutbound.Outbound
+	openVPNMu             sync.Mutex
+	openVPNOutbounds      map[string]*ovpnoutbound.Outbound
+	shadowsocksMu         sync.Mutex
+	shadowsocksOutbounds  map[string]*ssoutbound.Outbound
+	ikev2Mu               sync.Mutex
+	ikev2Outbounds        map[string]*ikev2outbound.Outbound
+	vlessRealityMu        sync.Mutex
+	vlessRealityOutbounds map[string]*vlessrealityoutbound.Outbound
+	processMu             sync.Mutex
+	processCache          map[string]trafficprocess.Info
+	trayPreferenceMu      sync.RWMutex
+	applyTrayPreference   func(bool)
 }
 
 type SSHOutboundRequest struct {
@@ -61,13 +77,334 @@ type WireGuardOutboundRequest struct {
 	PersistentKeepalive int      `json:"persistentKeepalive"`
 }
 
+type OpenVPNOutboundRequest struct {
+	ID          string   `json:"id"`
+	ProfilePath string   `json:"profilePath"`
+	Username    string   `json:"username"`
+	Password    string   `json:"password"`
+	DNS         []string `json:"dns"`
+}
+
+type ShadowsocksOutboundRequest struct {
+	ID       string `json:"id"`
+	Host     string `json:"host"`
+	Port     uint16 `json:"port"`
+	Method   string `json:"method"`
+	Password string `json:"password"`
+}
+
+type IKEv2OutboundRequest struct {
+	ID          string `json:"id"`
+	Host        string `json:"host"`
+	Port        uint16 `json:"port"`
+	AuthMethod  string `json:"authMethod"`
+	Username    string `json:"username"`
+	Password    string `json:"password"`
+	PSK         string `json:"psk"`
+	LocalID     string `json:"localID"`
+	LocalIDType string `json:"localIDType"`
+	RemoteID    string `json:"remoteID"`
+	CAFile      string `json:"caFile"`
+}
+
+type VLESSRealityOutboundRequest struct {
+	ID          string `json:"id"`
+	Host        string `json:"host"`
+	Port        uint16 `json:"port"`
+	UUID        string `json:"uuid"`
+	ServerName  string `json:"serverName"`
+	PublicKey   string `json:"publicKey"`
+	ShortID     string `json:"shortID"`
+	Fingerprint string `json:"fingerprint"`
+	Flow        string `json:"flow"`
+	SpiderX     string `json:"spiderX"`
+}
+
 type SystemProxyStatus struct {
 	Enabled   bool   `json:"enabled"`
 	InboundID string `json:"inboundId"`
 }
 
 func NewUIService(app *App, logbuf *LogBuffer, logger *slog.Logger) *UIService {
-	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool), wireGuardPools: make(map[string]*wgoutbound.Outbound), processCache: make(map[string]trafficprocess.Info)}
+	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool), wireGuardPools: make(map[string]*wgoutbound.Outbound), openVPNOutbounds: make(map[string]*ovpnoutbound.Outbound), shadowsocksOutbounds: make(map[string]*ssoutbound.Outbound), ikev2Outbounds: make(map[string]*ikev2outbound.Outbound), vlessRealityOutbounds: make(map[string]*vlessrealityoutbound.Outbound), processCache: make(map[string]trafficprocess.Info)}
+}
+
+func (s *UIService) StartVLESSRealityOutbound(request VLESSRealityOutboundRequest) (vlessrealityoutbound.Status, error) {
+	s.vlessRealityMu.Lock()
+	defer s.vlessRealityMu.Unlock()
+	id := strings.TrimSpace(request.ID)
+	if existing := s.vlessRealityOutbounds[id]; existing != nil {
+		if status := existing.Status(); status.Connected {
+			return status, nil
+		}
+		s.runtime.RemoveOutbound(id)
+		if err := existing.Close(); err != nil {
+			return existing.Status(), fmt.Errorf("close failed VLESS/REALITY outbound before reconnect: %w", err)
+		}
+		delete(s.vlessRealityOutbounds, id)
+	}
+	outbound, err := vlessrealityoutbound.New(vlessrealityoutbound.Config{
+		ID: request.ID, Host: request.Host, Port: request.Port, UUID: request.UUID,
+		ServerName: request.ServerName, PublicKey: request.PublicKey, ShortID: request.ShortID,
+		Fingerprint: request.Fingerprint, Flow: request.Flow, SpiderX: request.SpiderX,
+	}, s.logger)
+	if err != nil {
+		s.logger.Warn("VLESS/REALITY outbound configuration rejected", "outbound_id", id, "error", err)
+		return vlessrealityoutbound.Status{}, err
+	}
+	if err := outbound.Start(context.Background()); err != nil {
+		_ = outbound.Close()
+		s.logger.Error("VLESS/REALITY outbound startup failed", "outbound_id", id, "server", strings.TrimSpace(request.Host), "error", err)
+		return vlessrealityoutbound.Status{}, err
+	}
+	if err := s.runtime.RegisterOutbound(outbound.ID(), outbound); err != nil {
+		_ = outbound.Close()
+		return vlessrealityoutbound.Status{}, err
+	}
+	s.vlessRealityOutbounds[outbound.ID()] = outbound
+	status := outbound.Status()
+	s.logger.Info("VLESS/REALITY outbound ready", "outbound_id", outbound.ID(), "server", status.Server, "server_name", status.ServerName, "flow", status.Flow)
+	return status, nil
+}
+
+func (s *UIService) GetVLESSRealityOutboundStatuses() []vlessrealityoutbound.Status {
+	s.vlessRealityMu.Lock()
+	defer s.vlessRealityMu.Unlock()
+	statuses := make([]vlessrealityoutbound.Status, 0, len(s.vlessRealityOutbounds))
+	for _, outbound := range s.vlessRealityOutbounds {
+		statuses = append(statuses, outbound.Status())
+	}
+	return statuses
+}
+
+func (s *UIService) StopVLESSRealityOutbound(id string) error {
+	s.vlessRealityMu.Lock()
+	defer s.vlessRealityMu.Unlock()
+	id = strings.TrimSpace(id)
+	outbound := s.vlessRealityOutbounds[id]
+	if outbound == nil {
+		return nil
+	}
+	s.runtime.RemoveOutbound(id)
+	delete(s.vlessRealityOutbounds, id)
+	if err := outbound.Close(); err != nil {
+		s.logger.Warn("VLESS/REALITY outbound close failed", "outbound_id", id, "error", err)
+		return err
+	}
+	s.logger.Info("VLESS/REALITY outbound stopped", "outbound_id", id)
+	return nil
+}
+
+func (s *UIService) SelectIKEv2CAFile() (string, error) {
+	path, err := application.Get().Dialog.OpenFile().
+		SetTitle("Select IKEv2 CA certificate").
+		AddFilter("PEM certificates", "*.pem;*.crt;*.cer").
+		PromptForSingleSelection()
+	if err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func (s *UIService) StartIKEv2Outbound(request IKEv2OutboundRequest) (ikev2outbound.Status, error) {
+	s.ikev2Mu.Lock()
+	defer s.ikev2Mu.Unlock()
+	id := strings.TrimSpace(request.ID)
+	if existing := s.ikev2Outbounds[id]; existing != nil {
+		if status := existing.Status(); status.Connected {
+			return status, nil
+		}
+		s.runtime.RemoveOutbound(id)
+		if err := existing.Close(); err != nil {
+			return existing.Status(), fmt.Errorf("close failed IKEv2 outbound before reconnect: %w", err)
+		}
+		delete(s.ikev2Outbounds, id)
+	}
+	outbound, err := ikev2outbound.New(ikev2outbound.Config{
+		ID: request.ID, Host: request.Host, Port: request.Port, AuthMethod: request.AuthMethod,
+		Username: request.Username, Password: request.Password, PSK: request.PSK,
+		LocalID: request.LocalID, LocalIDType: request.LocalIDType, RemoteID: request.RemoteID, CAFile: request.CAFile,
+	}, s.logger)
+	if err != nil {
+		s.logger.Warn("IKEv2 outbound configuration rejected", "outbound_id", id, "error", err)
+		return ikev2outbound.Status{}, err
+	}
+	if err := outbound.Start(context.Background()); err != nil {
+		_ = outbound.Close()
+		s.logger.Error("IKEv2 outbound startup failed", "outbound_id", id, "server", strings.TrimSpace(request.Host), "auth_method", strings.TrimSpace(request.AuthMethod), "error", err)
+		return ikev2outbound.Status{}, err
+	}
+	if err := s.runtime.RegisterOutbound(outbound.ID(), outbound); err != nil {
+		_ = outbound.Close()
+		return ikev2outbound.Status{}, err
+	}
+	s.ikev2Outbounds[outbound.ID()] = outbound
+	status := outbound.Status()
+	s.logger.Info("IKEv2 outbound connected", "outbound_id", outbound.ID(), "server", status.Server, "auth_method", status.AuthMethod, "local_ip", status.LocalIP, "local_ip6", status.LocalIP6)
+	return status, nil
+}
+
+func (s *UIService) GetIKEv2OutboundStatuses() []ikev2outbound.Status {
+	s.ikev2Mu.Lock()
+	defer s.ikev2Mu.Unlock()
+	statuses := make([]ikev2outbound.Status, 0, len(s.ikev2Outbounds))
+	for _, outbound := range s.ikev2Outbounds {
+		statuses = append(statuses, outbound.Status())
+	}
+	return statuses
+}
+
+func (s *UIService) StopIKEv2Outbound(id string) error {
+	s.ikev2Mu.Lock()
+	defer s.ikev2Mu.Unlock()
+	id = strings.TrimSpace(id)
+	outbound := s.ikev2Outbounds[id]
+	if outbound == nil {
+		return nil
+	}
+	s.runtime.RemoveOutbound(id)
+	delete(s.ikev2Outbounds, id)
+	if err := outbound.Close(); err != nil {
+		s.logger.Warn("IKEv2 outbound close failed", "outbound_id", id, "error", err)
+		return err
+	}
+	s.logger.Info("IKEv2 outbound stopped", "outbound_id", id)
+	return nil
+}
+
+func (s *UIService) StartShadowsocksOutbound(request ShadowsocksOutboundRequest) (ssoutbound.Status, error) {
+	s.shadowsocksMu.Lock()
+	defer s.shadowsocksMu.Unlock()
+	id := strings.TrimSpace(request.ID)
+	if existing := s.shadowsocksOutbounds[id]; existing != nil {
+		if status := existing.Status(); status.Connected {
+			return status, nil
+		}
+		s.runtime.RemoveOutbound(id)
+		if err := existing.Close(); err != nil {
+			return existing.Status(), fmt.Errorf("close failed Shadowsocks outbound before reconnect: %w", err)
+		}
+		delete(s.shadowsocksOutbounds, id)
+	}
+	outbound, err := ssoutbound.New(ssoutbound.Config{ID: request.ID, Host: request.Host, Port: request.Port, Method: request.Method, Password: request.Password}, s.logger)
+	if err != nil {
+		s.logger.Warn("Shadowsocks outbound configuration rejected", "outbound_id", id, "error", err)
+		return ssoutbound.Status{}, err
+	}
+	if err := outbound.Start(context.Background()); err != nil {
+		_ = outbound.Close()
+		s.logger.Error("Shadowsocks outbound startup failed", "outbound_id", id, "error", err)
+		return ssoutbound.Status{}, err
+	}
+	if err := s.runtime.RegisterOutbound(outbound.ID(), outbound); err != nil {
+		_ = outbound.Close()
+		return ssoutbound.Status{}, err
+	}
+	s.shadowsocksOutbounds[outbound.ID()] = outbound
+	status := outbound.Status()
+	s.logger.Info("Shadowsocks outbound connected", "outbound_id", outbound.ID(), "endpoint", status.Endpoint, "method", status.Method)
+	return status, nil
+}
+
+func (s *UIService) GetShadowsocksOutboundStatuses() []ssoutbound.Status {
+	s.shadowsocksMu.Lock()
+	defer s.shadowsocksMu.Unlock()
+	statuses := make([]ssoutbound.Status, 0, len(s.shadowsocksOutbounds))
+	for _, outbound := range s.shadowsocksOutbounds {
+		statuses = append(statuses, outbound.Status())
+	}
+	return statuses
+}
+
+func (s *UIService) StopShadowsocksOutbound(id string) error {
+	s.shadowsocksMu.Lock()
+	defer s.shadowsocksMu.Unlock()
+	id = strings.TrimSpace(id)
+	outbound := s.shadowsocksOutbounds[id]
+	if outbound == nil {
+		return nil
+	}
+	s.runtime.RemoveOutbound(id)
+	delete(s.shadowsocksOutbounds, id)
+	if err := outbound.Close(); err != nil {
+		s.logger.Warn("Shadowsocks outbound close failed", "outbound_id", id, "error", err)
+		return err
+	}
+	s.logger.Info("Shadowsocks outbound stopped", "outbound_id", id)
+	return nil
+}
+
+func (s *UIService) SelectOpenVPNProfile() (string, error) {
+	path, err := application.Get().Dialog.OpenFile().
+		SetTitle("Select OpenVPN profile").
+		AddFilter("OpenVPN profiles", "*.ovpn;*.conf").
+		PromptForSingleSelection()
+	if err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func (s *UIService) StartOpenVPNOutbound(request OpenVPNOutboundRequest) (ovpnoutbound.Status, error) {
+	s.openVPNMu.Lock()
+	defer s.openVPNMu.Unlock()
+	id := strings.TrimSpace(request.ID)
+	if existing := s.openVPNOutbounds[id]; existing != nil {
+		if status := existing.Status(); status.Connected {
+			return status, nil
+		}
+		s.runtime.RemoveOutbound(id)
+		if err := existing.Close(); err != nil {
+			return existing.Status(), fmt.Errorf("close failed OpenVPN outbound before reconnect: %w", err)
+		}
+		delete(s.openVPNOutbounds, id)
+	}
+	outbound, err := ovpnoutbound.New(ovpnoutbound.Config{ID: request.ID, ProfilePath: request.ProfilePath, Username: request.Username, Password: request.Password, DNS: request.DNS}, s.logger)
+	if err != nil {
+		s.logger.Warn("OpenVPN outbound configuration rejected", "outbound_id", id, "error", err)
+		return ovpnoutbound.Status{}, err
+	}
+	if err := outbound.Start(context.Background()); err != nil {
+		_ = outbound.Close()
+		s.logger.Error("OpenVPN outbound startup failed", "outbound_id", id, "error", err)
+		return ovpnoutbound.Status{}, err
+	}
+	if err := s.runtime.RegisterOutbound(outbound.ID(), outbound); err != nil {
+		_ = outbound.Close()
+		return ovpnoutbound.Status{}, err
+	}
+	s.openVPNOutbounds[outbound.ID()] = outbound
+	status := outbound.Status()
+	s.logger.Info("OpenVPN outbound connected", "outbound_id", outbound.ID(), "endpoint", status.Endpoint, "transport", status.Transport)
+	return status, nil
+}
+
+func (s *UIService) StopOpenVPNOutbound(id string) error {
+	s.openVPNMu.Lock()
+	defer s.openVPNMu.Unlock()
+	id = strings.TrimSpace(id)
+	outbound := s.openVPNOutbounds[id]
+	if outbound == nil {
+		return nil
+	}
+	s.runtime.RemoveOutbound(id)
+	delete(s.openVPNOutbounds, id)
+	if err := outbound.Close(); err != nil {
+		s.logger.Warn("OpenVPN outbound close failed", "outbound_id", id, "error", err)
+		return err
+	}
+	s.logger.Info("OpenVPN outbound stopped", "outbound_id", id)
+	return nil
+}
+
+func (s *UIService) GetOpenVPNOutboundStatuses() []ovpnoutbound.Status {
+	s.openVPNMu.Lock()
+	defer s.openVPNMu.Unlock()
+	statuses := make([]ovpnoutbound.Status, 0, len(s.openVPNOutbounds))
+	for _, outbound := range s.openVPNOutbounds {
+		statuses = append(statuses, outbound.Status())
+	}
+	return statuses
 }
 
 func (s *UIService) StartWireGuardOutbound(request WireGuardOutboundRequest) (wgoutbound.Status, error) {
@@ -115,6 +452,30 @@ func (s *UIService) StopWireGuardOutbound(id string) error {
 }
 
 func (s *UIService) StopOutbound(id string) error {
+	s.vlessRealityMu.Lock()
+	_, isVLESSReality := s.vlessRealityOutbounds[strings.TrimSpace(id)]
+	s.vlessRealityMu.Unlock()
+	if isVLESSReality {
+		return s.StopVLESSRealityOutbound(id)
+	}
+	s.ikev2Mu.Lock()
+	_, isIKEv2 := s.ikev2Outbounds[strings.TrimSpace(id)]
+	s.ikev2Mu.Unlock()
+	if isIKEv2 {
+		return s.StopIKEv2Outbound(id)
+	}
+	s.shadowsocksMu.Lock()
+	_, isShadowsocks := s.shadowsocksOutbounds[strings.TrimSpace(id)]
+	s.shadowsocksMu.Unlock()
+	if isShadowsocks {
+		return s.StopShadowsocksOutbound(id)
+	}
+	s.openVPNMu.Lock()
+	_, isOpenVPN := s.openVPNOutbounds[strings.TrimSpace(id)]
+	s.openVPNMu.Unlock()
+	if isOpenVPN {
+		return s.StopOpenVPNOutbound(id)
+	}
 	s.wireGuardMu.Lock()
 	_, isWireGuard := s.wireGuardPools[strings.TrimSpace(id)]
 	s.wireGuardMu.Unlock()
@@ -359,6 +720,42 @@ func (s *UIService) close() {
 	}
 	s.wireGuardPools = make(map[string]*wgoutbound.Outbound)
 	s.wireGuardMu.Unlock()
+	s.openVPNMu.Lock()
+	for id, outbound := range s.openVPNOutbounds {
+		s.runtime.RemoveOutbound(id)
+		if err := outbound.Close(); err != nil {
+			s.logger.Warn("OpenVPN outbound shutdown failed", "outbound_id", id, "error", err)
+		}
+	}
+	s.openVPNOutbounds = make(map[string]*ovpnoutbound.Outbound)
+	s.openVPNMu.Unlock()
+	s.shadowsocksMu.Lock()
+	for id, outbound := range s.shadowsocksOutbounds {
+		s.runtime.RemoveOutbound(id)
+		if err := outbound.Close(); err != nil {
+			s.logger.Warn("Shadowsocks outbound shutdown failed", "outbound_id", id, "error", err)
+		}
+	}
+	s.shadowsocksOutbounds = make(map[string]*ssoutbound.Outbound)
+	s.shadowsocksMu.Unlock()
+	s.ikev2Mu.Lock()
+	for id, outbound := range s.ikev2Outbounds {
+		s.runtime.RemoveOutbound(id)
+		if err := outbound.Close(); err != nil {
+			s.logger.Warn("IKEv2 outbound shutdown failed", "outbound_id", id, "error", err)
+		}
+	}
+	s.ikev2Outbounds = make(map[string]*ikev2outbound.Outbound)
+	s.ikev2Mu.Unlock()
+	s.vlessRealityMu.Lock()
+	for id, outbound := range s.vlessRealityOutbounds {
+		s.runtime.RemoveOutbound(id)
+		if err := outbound.Close(); err != nil {
+			s.logger.Warn("VLESS/REALITY outbound shutdown failed", "outbound_id", id, "error", err)
+		}
+	}
+	s.vlessRealityOutbounds = make(map[string]*vlessrealityoutbound.Outbound)
+	s.vlessRealityMu.Unlock()
 }
 
 func (s *UIService) GetState() TunnelSnapshot {
@@ -390,6 +787,30 @@ func (s *UIService) SetLogCapacity(capacity int) LogSettings {
 	settings := s.logbuf.SetCapacity(capacity)
 	s.logger.Info("log retention capacity changed", "capacity", settings.Capacity)
 	return settings
+}
+
+func (s *UIService) GetRunAtStartup() (bool, error) {
+	return startup.Enabled()
+}
+
+func (s *UIService) SetRunAtStartup(enabled bool) (bool, error) {
+	if err := startup.SetEnabled(enabled); err != nil {
+		s.logger.Error("application startup preference update failed", "enabled", enabled, "error", err)
+		return false, err
+	}
+	s.logger.Info("application startup preference changed", "enabled", enabled)
+	return enabled, nil
+}
+
+func (s *UIService) SetTrayEnabled(enabled bool) bool {
+	s.trayPreferenceMu.RLock()
+	apply := s.applyTrayPreference
+	s.trayPreferenceMu.RUnlock()
+	if apply != nil {
+		apply(enabled)
+	}
+	s.logger.Info("system tray preference changed", "enabled", enabled)
+	return enabled
 }
 
 // LogUIEvent records a known frontend action without accepting arbitrary user

@@ -56,6 +56,29 @@ export function GetLogSettings() {
 }
 
 /**
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function GetRunAtStartup() {
+    return $Call.ByID(421064832);
+}
+
+/**
+ * @param {boolean} enabled
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function SetRunAtStartup(enabled) {
+    return $Call.ByID(488657604, enabled);
+}
+
+/**
+ * @param {boolean} enabled
+ * @returns {$CancellablePromise<boolean>}
+ */
+export function SetTrayEnabled(enabled) {
+    return $Call.ByID(3214990978, enabled);
+}
+
+/**
  * @param {number} afterID
  * @returns {$CancellablePromise<$models.LogEntry[] | null>}
  */
@@ -75,6 +98,34 @@ export function GetSSHOutboundStatuses() {
  */
 export function GetWireGuardOutboundStatuses() {
     return $Call.ByID(3231876615);
+}
+
+/**
+ * @returns {$CancellablePromise<any[]>}
+ */
+export function GetOpenVPNOutboundStatuses() {
+    return $Call.ByID(1218237913);
+}
+
+/**
+ * @returns {$CancellablePromise<any[]>}
+ */
+export function GetShadowsocksOutboundStatuses() {
+    return $Call.ByID(636472456);
+}
+
+/**
+ * @returns {$CancellablePromise<any[]>}
+ */
+export function GetIKEv2OutboundStatuses() {
+    return $Call.ByID(1072573342);
+}
+
+/**
+ * @returns {$CancellablePromise<any[]>}
+ */
+export function GetVLESSRealityOutboundStatuses() {
+    return $Call.ByID(1693732354);
 }
 
 /**
@@ -194,6 +245,60 @@ export function StartWireGuardOutbound(request) {
 }
 
 /**
+ * @returns {$CancellablePromise<string>}
+ */
+export function SelectOpenVPNProfile() {
+    return $Call.ByID(843526894);
+}
+
+/**
+ * @param {any} request
+ * @returns {$CancellablePromise<any>}
+ */
+export function StartOpenVPNOutbound(request) {
+    return $Call.ByID(2828319711, request);
+}
+
+/**
+ * @param {object} request
+ * @returns {$CancellablePromise<any>}
+ */
+export function StartShadowsocksOutbound(request) {
+    return $Call.ByID(3054879718, request);
+}
+
+/**
+ * @returns {$CancellablePromise<string>}
+ */
+export function SelectIKEv2CAFile() {
+    return $Call.ByID(1920668572);
+}
+
+/**
+ * @param {object} request
+ * @returns {$CancellablePromise<any>}
+ */
+export function StartIKEv2Outbound(request) {
+    return $Call.ByID(990502768, request);
+}
+
+/**
+ * @param {object} request
+ * @returns {$CancellablePromise<any>}
+ */
+export function StartVLESSRealityOutbound(request) {
+    return $Call.ByID(2468336540, request);
+}
+
+/**
+ * @param {string} id
+ * @returns {$CancellablePromise<void>}
+ */
+export function StopOpenVPNOutbound(id) {
+    return $Call.ByID(3310381845, id);
+}
+
+/**
  * @param {string} id
  * @returns {$CancellablePromise<void>}
  */
@@ -207,4 +312,12 @@ export function StopOutbound(id) {
  */
 export function StopSSHOutbound(id) {
     return $Call.ByID(3780582635, id);
+}
+
+/**
+ * @param {string} id
+ * @returns {$CancellablePromise<void>}
+ */
+export function StopShadowsocksOutbound(id) {
+    return $Call.ByID(2288188676, id);
 }

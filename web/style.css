@@ -93,3 +93,6 @@
 body,body *{-webkit-user-select:none;user-select:none}
 .log-entry,.log-entry *{-webkit-user-select:text;user-select:text}
 .outbound-fields{border:0;padding:0;margin:0;min-width:0}
+.startup-toggle{display:flex!important;align-items:center;gap:10px;margin:0!important;color:#354740;font-size:12px;font-weight:600}
+.startup-toggle input{width:16px;height:16px;margin:0;accent-color:#147d62}
+[data-theme="dark"] .startup-toggle{color:#c9d6d0}

@@ -49,6 +49,8 @@ func main() {
 	var windowMu sync.Mutex
 	var window *application.WebviewWindow
 	pendingWindowActivation := false
+	var trayEnabledMu sync.RWMutex
+	trayEnabled := true
 	showWindow := func() {
 		windowMu.Lock()
 		defer windowMu.Unlock()
@@ -113,8 +115,17 @@ func main() {
 		showWindow()
 	}
 	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
-		window.Hide()
+		trayEnabledMu.RLock()
+		keepRunning := trayEnabled
+		trayEnabledMu.RUnlock()
+		if keepRunning {
+			window.Hide()
+			event.Cancel()
+			return
+		}
+		logger.Info("main window closed with tray disabled; exiting application")
 		event.Cancel()
+		go app.Quit()
 	})
 
 	tray := app.SystemTray.New().SetIcon(trayIcon)
@@ -124,6 +135,18 @@ func main() {
 	trayMenu.Add("Quit").OnClick(func(*application.Context) { app.Quit() })
 	tray.SetMenu(trayMenu)
 	tray.OnClick(func() { showWindow() })
+	service.trayPreferenceMu.Lock()
+	service.applyTrayPreference = func(enabled bool) {
+		trayEnabledMu.Lock()
+		trayEnabled = enabled
+		trayEnabledMu.Unlock()
+		if enabled {
+			tray.Show()
+		} else {
+			tray.Hide()
+		}
+	}
+	service.trayPreferenceMu.Unlock()
 
 	runErr := app.Run()
 	service.close()

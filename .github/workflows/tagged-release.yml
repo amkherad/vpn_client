@@ -1,0 +1,105 @@
+name: Tagged release
+
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-amd64
+            runner: windows-2025
+            goos: windows
+            goarch: amd64
+            cgo: "0"
+            extension: .exe
+            ldflags: -s -w -H=windowsgui
+          - platform: windows-arm64
+            runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            cgo: "0"
+            extension: .exe
+            ldflags: -s -w -H=windowsgui
+          - platform: macos-amd64
+            runner: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            cgo: "1"
+            extension: ""
+            ldflags: -s -w
+          - platform: macos-arm64
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
+            cgo: "1"
+            extension: ""
+            ldflags: -s -w
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+            cgo: "1"
+            extension: ""
+            ldflags: -s -w
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            cgo: "1"
+            extension: ""
+            ldflags: -s -w
+    steps:
+      - name: Install Wails Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build executable
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: ${{ matrix.cgo }}
+          OUTPUT: vpn-client-${{ matrix.platform }}${{ matrix.extension }}
+          LDFLAGS: ${{ matrix.ldflags }}
+        run: go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o "$OUTPUT" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vpn-client-${{ matrix.platform }}
+          path: vpn-client-${{ matrix.platform }}${{ matrix.extension }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release named after tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: gh release create "$TAG_NAME" release-assets/* --title "$TAG_NAME" --generate-notes
