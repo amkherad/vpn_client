@@ -71,6 +71,13 @@ export function GetSSHOutboundStatuses() {
 }
 
 /**
+ * @returns {$CancellablePromise<any[]>}
+ */
+export function GetWireGuardOutboundStatuses() {
+    return $Call.ByID(3231876615);
+}
+
+/**
  * @returns {$CancellablePromise<$models.TunnelSnapshot>}
  */
 export function GetState() {
@@ -176,6 +183,22 @@ export function SetTrafficCapacity(capacity) {
  */
 export function StartSSHOutbound(request) {
     return $Call.ByID(2219276261, request);
+}
+
+/**
+ * @param {object} request
+ * @returns {$CancellablePromise<any>}
+ */
+export function StartWireGuardOutbound(request) {
+    return $Call.ByID(1535567921, request);
+}
+
+/**
+ * @param {string} id
+ * @returns {$CancellablePromise<void>}
+ */
+export function StopOutbound(id) {
+    return $Call.ByID(2535696011, id);
 }
 
 /**

@@ -89,6 +89,7 @@
 .route-endpoints{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}.route-endpoints>label{min-width:0}@media(max-width:520px){.route-endpoints{grid-template-columns:1fr}}
 [data-theme="dark"] .log-entry{border-color:#263530}
 
+/* Disable selection in the UI; log rows remain selectable for copying. */
 body,body *{-webkit-user-select:none;user-select:none}
-input,textarea{-webkit-user-select:text;user-select:text}
 .log-entry,.log-entry *{-webkit-user-select:text;user-select:text}
+.outbound-fields{border:0;padding:0;margin:0;min-width:0}

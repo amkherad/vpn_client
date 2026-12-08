@@ -10,6 +10,7 @@ import (
 	"time"
 
 	sshoutbound "vpn_client/outbound/ssh"
+	wgoutbound "vpn_client/outbound/wireguard"
 	"vpn_client/proxy"
 	"vpn_client/proxy/systemproxy"
 	"vpn_client/routing"
@@ -29,6 +30,8 @@ type UIService struct {
 	proxyInboundID  string
 	sshMu           sync.Mutex
 	sshPools        map[string]*sshoutbound.Pool
+	wireGuardMu     sync.Mutex
+	wireGuardPools  map[string]*wgoutbound.Outbound
 	processMu       sync.Mutex
 	processCache    map[string]trafficprocess.Info
 }
@@ -45,13 +48,90 @@ type SSHOutboundRequest struct {
 	HealthCheckIntervalMillis int    `json:"healthCheckIntervalMillis"`
 }
 
+type WireGuardOutboundRequest struct {
+	ID                  string   `json:"id"`
+	PrivateKey          string   `json:"privateKey"`
+	PeerPublicKey       string   `json:"peerPublicKey"`
+	PresharedKey        string   `json:"presharedKey"`
+	Endpoint            string   `json:"endpoint"`
+	Addresses           []string `json:"addresses"`
+	DNS                 []string `json:"dns"`
+	AllowedIPs          []string `json:"allowedIPs"`
+	MTU                 int      `json:"mtu"`
+	PersistentKeepalive int      `json:"persistentKeepalive"`
+}
+
 type SystemProxyStatus struct {
 	Enabled   bool   `json:"enabled"`
 	InboundID string `json:"inboundId"`
 }
 
 func NewUIService(app *App, logbuf *LogBuffer, logger *slog.Logger) *UIService {
-	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool), processCache: make(map[string]trafficprocess.Info)}
+	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool), wireGuardPools: make(map[string]*wgoutbound.Outbound), processCache: make(map[string]trafficprocess.Info)}
+}
+
+func (s *UIService) StartWireGuardOutbound(request WireGuardOutboundRequest) (wgoutbound.Status, error) {
+	s.wireGuardMu.Lock()
+	defer s.wireGuardMu.Unlock()
+	id := strings.TrimSpace(request.ID)
+	if existing := s.wireGuardPools[id]; existing != nil {
+		return existing.Status(), nil
+	}
+	pool, err := wgoutbound.New(wgoutbound.Config{ID: request.ID, PrivateKey: request.PrivateKey, PeerPublicKey: request.PeerPublicKey, PresharedKey: request.PresharedKey, Endpoint: request.Endpoint, Addresses: request.Addresses, DNS: request.DNS, AllowedIPs: request.AllowedIPs, MTU: request.MTU, PersistentKeepalive: request.PersistentKeepalive}, s.logger)
+	if err != nil {
+		s.logger.Warn("WireGuard outbound configuration rejected", "outbound_id", id, "error", err)
+		return wgoutbound.Status{}, err
+	}
+	if err := pool.Start(context.Background()); err != nil {
+		_ = pool.Close()
+		s.logger.Error("WireGuard outbound startup failed", "outbound_id", id, "error", err)
+		return wgoutbound.Status{}, err
+	}
+	if err := s.runtime.RegisterOutbound(pool.ID(), pool); err != nil {
+		_ = pool.Close()
+		return wgoutbound.Status{}, err
+	}
+	s.wireGuardPools[pool.ID()] = pool
+	s.logger.Info("WireGuard outbound connected", "outbound_id", pool.ID(), "endpoint", request.Endpoint)
+	return pool.Status(), nil
+}
+
+func (s *UIService) StopWireGuardOutbound(id string) error {
+	s.wireGuardMu.Lock()
+	defer s.wireGuardMu.Unlock()
+	id = strings.TrimSpace(id)
+	pool := s.wireGuardPools[id]
+	if pool == nil {
+		return nil
+	}
+	s.runtime.RemoveOutbound(id)
+	delete(s.wireGuardPools, id)
+	if err := pool.Close(); err != nil {
+		s.logger.Warn("WireGuard outbound close failed", "outbound_id", id, "error", err)
+		return err
+	}
+	s.logger.Info("WireGuard outbound stopped", "outbound_id", id)
+	return nil
+}
+
+func (s *UIService) StopOutbound(id string) error {
+	s.wireGuardMu.Lock()
+	_, isWireGuard := s.wireGuardPools[strings.TrimSpace(id)]
+	s.wireGuardMu.Unlock()
+	if isWireGuard {
+		return s.StopWireGuardOutbound(id)
+	}
+	return s.StopSSHOutbound(id)
+}
+
+func (s *UIService) GetWireGuardOutboundStatuses() []wgoutbound.Status {
+	s.wireGuardMu.Lock()
+	defer s.wireGuardMu.Unlock()
+	statuses := make([]wgoutbound.Status, 0, len(s.wireGuardPools))
+	for _, outbound := range s.wireGuardPools {
+		statuses = append(statuses, outbound.Status())
+	}
+	return statuses
 }
 
 func (s *UIService) StartSSHOutbound(request SSHOutboundRequest) (sshoutbound.Status, error) {
@@ -270,6 +350,15 @@ func (s *UIService) close() {
 	}
 	s.sshPools = make(map[string]*sshoutbound.Pool)
 	s.sshMu.Unlock()
+	s.wireGuardMu.Lock()
+	for id, outbound := range s.wireGuardPools {
+		s.runtime.RemoveOutbound(id)
+		if err := outbound.Close(); err != nil {
+			s.logger.Warn("WireGuard outbound shutdown failed", "outbound_id", id, "error", err)
+		}
+	}
+	s.wireGuardPools = make(map[string]*wgoutbound.Outbound)
+	s.wireGuardMu.Unlock()
 }
 
 func (s *UIService) GetState() TunnelSnapshot {
