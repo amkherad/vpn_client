@@ -7,8 +7,10 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -514,12 +516,14 @@ func (r *Router) runSession(current *session, inbound InboundConnection) {
 		r.rejectSession(current, inbound, Rejection{Code: RejectUnknownOutbound, Message: "selected outbound is unavailable"})
 		return
 	}
-	r.logger.Info("route selected", "session_id", current.id, "outbound_id", decision.OutboundID, "network", destination.Network)
+	r.logger.Info("route selected", "session_id", current.id, "outbound_id", decision.OutboundID, "network", destination.Network, "destination_host", destination.Host, "destination_port", destination.Port)
 
+	dialStarted := time.Now()
 	remote, err := outbound.Dial(current.ctx, DialRequest{Destination: destination, Metadata: metadata})
+	dialDuration := time.Since(dialStarted)
 	if err != nil {
-		r.logger.Warn("outbound dial failed", "session_id", current.id, "outbound_id", decision.OutboundID, "error", err)
-		r.rejectSession(current, inbound, Rejection{Code: RejectDialFailed, Message: "could not establish outbound connection"})
+		r.logger.Warn("outbound dial failed", "session_id", current.id, "outbound_id", decision.OutboundID, "network", destination.Network, "destination_host", destination.Host, "destination_port", destination.Port, "duration", dialDuration, "error", err)
+		r.rejectSession(current, inbound, Rejection{Code: RejectDialFailed, Message: fmt.Sprintf("could not establish outbound connection: %v", err)})
 		return
 	}
 	if remote == nil {
@@ -527,21 +531,51 @@ func (r *Router) runSession(current *session, inbound InboundConnection) {
 		return
 	}
 	current.conns.setRight(remote)
-	r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "relaying" })
 	if err := inbound.Accept(current.ctx); err != nil {
-		r.logger.Warn("inbound acceptance failed", "session_id", current.id, "error", err)
-		r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "failed"; s.Error = err.Error() })
+		if isExpectedPeerDisconnect(err) {
+			r.logger.Debug("inbound client disconnected before tunnel acceptance", "session_id", current.id, "outbound_id", decision.OutboundID, "outbound_dial_duration", dialDuration, "error", err)
+		} else {
+			r.logger.Warn("inbound acceptance failed", "session_id", current.id, "outbound_id", decision.OutboundID, "outbound_dial_duration", dialDuration, "error", err)
+			r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "failed"; s.Error = err.Error() })
+		}
 		return
 	}
+	// Flush the protocol's success response before synchronously updating the
+	// traffic observer. The observer may contend with other sessions while it
+	// updates the bounded traffic history; that must not delay CONNECT clients.
+	r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "relaying" })
 	if err := relayPairWithActivity(current.ctx, current.conns, remote, r.cfg.CopyBufferSize, func(upload, download uint64) {
 		r.updateConnection(current, func(snapshot *ConnectionSnapshot) {
 			snapshot.UploadBytes += upload
 			snapshot.DownloadBytes += download
 		})
 	}); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
-		r.logger.Warn("stream relay ended with error", "session_id", current.id, "error", err)
-		r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "failed"; s.Error = err.Error() })
+		if isExpectedPeerDisconnect(err) {
+			r.logger.Debug("stream relay ended after peer disconnect", "session_id", current.id, "error", err)
+		} else {
+			r.logger.Warn("stream relay ended with error", "session_id", current.id, "error", err)
+			r.updateConnection(current, func(s *ConnectionSnapshot) { s.State = "failed"; s.Error = err.Error() })
+		}
 	}
+}
+
+// isExpectedPeerDisconnect recognizes socket aborts commonly produced when a
+// browser cancels a request or closes a proxy connection. These are session
+// teardown events, not router failures, and should not flood warning logs.
+func isExpectedPeerDisconnect(err error) bool {
+	if errors.Is(err, io.ErrClosedPipe) {
+		return true
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		// Winsock codes are distinct from syscall's portable placeholder errno
+		// values on Windows.
+		return errno == 10053 || errno == 10054 || errno == 10058
+	}
+	return errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 func addrString(addr net.Addr) string {

@@ -22,5 +22,6 @@ Callers select the packet outbound through the existing packet route selector. T
 - Native SSH tunnel mode supports complete IPv4 and IPv6 packets, including TCP, UDP, and other IP protocols handled by the remote tunnel setup.
 - The bridge reuses stream outbounds for TCP only. It does not synthesize UDP or other protocols.
 - OpenSSH server tunnel permissions and remote routing are prerequisites for native mode.
-- The UI and persisted TUN runtime lifecycle remain separate work; the adapters are available to packet-router construction and do not alter the stream router.
+- The UI owns TUN packet-router startup and shutdown separately from HTTP listeners. Stream outbounds are adapted through the TCP bridge; packet-capable protocols continue to require a packet outbound.
+- TUN route selection can match IP/CIDR filters from packet metadata. Domain filters need DNS-to-IP tracking, which is outside this milestone.
 - The packet router's outbound registry must assign distinct IDs to native and bridge adapters when both are configured.

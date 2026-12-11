@@ -205,6 +205,15 @@ export function SetHTTPInbound(config, enabled) {
 }
 
 /**
+ * @param {object} request
+ * @param {boolean} enabled
+ * @returns {$CancellablePromise<void>}
+ */
+export function SetTunInbound(request, enabled) {
+    return $Call.ByID(242087813, request, enabled);
+}
+
+/**
  * @param {number} capacity
  * @returns {$CancellablePromise<$models.LogSettings>}
  */

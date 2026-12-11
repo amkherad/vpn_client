@@ -152,3 +152,8 @@ input[type="checkbox"]:disabled{cursor:not-allowed;opacity:.55}
 [data-theme="dark"] .outbound-import-menu{border-color:#344640;box-shadow:0 12px 30px #0007}
 [data-theme="dark"] .outbound-import-menu button{color:#dce7e2}
 [data-theme="dark"] .outbound-import-menu button:hover,[data-theme="dark"] .outbound-import-menu button:focus-visible{background:#244237;color:#8ae0bd}
+.log-entry{grid-template-columns:64px 83px 52px 98px minmax(0,1fr)}
+.log-index{color:#9aa8a0;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+[data-theme="dark"] .log-index{color:#71857b}
+@media(max-width:800px){.log-entry{grid-template-columns:44px 74px 45px 74px minmax(0,1fr)}}
+@media(max-width:520px){.log-entry{grid-template-columns:36px 65px 43px minmax(0,1fr)}}

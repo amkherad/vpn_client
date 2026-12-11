@@ -74,23 +74,46 @@ func TestRejectWritesProxyStatus(t *testing.T) {
 	}
 }
 
-func TestNonConnectMethodIsRejected(t *testing.T) {
+func TestPlainHTTPProxyRequestIsForwardedInOriginForm(t *testing.T) {
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
-	result := make(chan error, 1)
-	go func() { _, err := newConnection(server, time.Now()); result <- err }()
-	if _, err := io.WriteString(client, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+	result := make(chan *connection, 1)
+	resultErr := make(chan error, 1)
+	go func() {
+		conn, err := newConnection(server, time.Now())
+		if err != nil {
+			resultErr <- err
+			return
+		}
+		result <- conn
+	}()
+	if _, err := io.WriteString(client, "GET http://example.com:51821/status?full=1 HTTP/1.1\r\nHost: example.com:51821\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	response, err := http.ReadResponse(bufio.NewReader(client), &http.Request{Method: http.MethodGet})
+	var conn *connection
+	select {
+	case conn = <-result:
+	case err := <-resultErr:
+		t.Fatal(err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out creating HTTP proxy connection")
+	}
+	defer conn.Close()
+	if destination := conn.Destination(); destination.Host != "example.com" || destination.Port != 51821 {
+		t.Fatalf("destination = %#v", destination)
+	}
+	forwarded, err := http.ReadRequest(bufio.NewReader(conn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusNotImplemented {
-		t.Fatalf("status = %s", response.Status)
+	if forwarded.RequestURI != "/status?full=1" {
+		t.Fatalf("forwarded request URI = %q", forwarded.RequestURI)
 	}
-	if err := <-result; err == nil {
-		t.Fatal("expected non-CONNECT method rejection")
+	if forwarded.Host != "example.com:51821" {
+		t.Fatalf("forwarded Host = %q", forwarded.Host)
+	}
+	if forwarded.Header.Get("Proxy-Authorization") != "" {
+		t.Fatal("proxy credentials were forwarded to the origin")
 	}
 }

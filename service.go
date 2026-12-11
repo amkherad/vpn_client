@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"vpn_client/inbound/proxy"
 	"vpn_client/inbound/proxy/systemproxy"
+	tunInbound "vpn_client/inbound/tun"
 	ikev2outbound "vpn_client/outbound/ikev2"
 	ovpnoutbound "vpn_client/outbound/openvpn"
 	ssoutbound "vpn_client/outbound/shadowsocks"
@@ -20,6 +22,9 @@ import (
 	wgoutbound "vpn_client/outbound/wireguard"
 	"vpn_client/routing"
 	"vpn_client/routing/direct"
+	"vpn_client/routing/packet"
+	"vpn_client/routing/packet/streambridge"
+	"vpn_client/routing/rules"
 	"vpn_client/routing/trafficprocess"
 	"vpn_client/startup"
 )
@@ -31,6 +36,8 @@ type UIService struct {
 	logbuf                *LogBuffer
 	logger                *slog.Logger
 	runtime               *proxy.InboundRuntime
+	tunMu                 sync.Mutex
+	tunRouters            map[string]*packet.Router
 	proxyMu               sync.Mutex
 	proxyController       systemproxy.Controller
 	proxyInboundID        string
@@ -126,8 +133,20 @@ type SystemProxyStatus struct {
 	InboundID string `json:"inboundId"`
 }
 
+type TunInboundRequest struct {
+	ID                string        `json:"id"`
+	Name              string        `json:"name"`
+	InterfaceName     string        `json:"interfaceName"`
+	MTU               int           `json:"mtu"`
+	Addresses         []string      `json:"addresses"`
+	Routes            []string      `json:"routes"`
+	ExcludedEndpoints []string      `json:"excludedEndpoints"`
+	OutboundID        string        `json:"outboundId"`
+	RouteRules        []rules.Route `json:"routeRules"`
+}
+
 func NewUIService(app *App, logbuf *LogBuffer, logger *slog.Logger) *UIService {
-	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool), wireGuardPools: make(map[string]*wgoutbound.Outbound), openVPNOutbounds: make(map[string]*ovpnoutbound.Outbound), shadowsocksOutbounds: make(map[string]*ssoutbound.Outbound), ikev2Outbounds: make(map[string]*ikev2outbound.Outbound), vlessRealityOutbounds: make(map[string]*vlessrealityoutbound.Outbound), processCache: make(map[string]trafficprocess.Info)}
+	return &UIService{app: app, logbuf: logbuf, logger: logger, runtime: proxy.NewInboundRuntime(logger), tunRouters: make(map[string]*packet.Router), proxyController: systemproxy.NewController(), sshPools: make(map[string]*sshoutbound.Pool), wireGuardPools: make(map[string]*wgoutbound.Outbound), openVPNOutbounds: make(map[string]*ovpnoutbound.Outbound), shadowsocksOutbounds: make(map[string]*ssoutbound.Outbound), ikev2Outbounds: make(map[string]*ikev2outbound.Outbound), vlessRealityOutbounds: make(map[string]*vlessrealityoutbound.Outbound), processCache: make(map[string]trafficprocess.Info)}
 }
 
 func (s *UIService) StartVLESSRealityOutbound(request VLESSRealityOutboundRequest) (vlessrealityoutbound.Status, error) {
@@ -508,7 +527,7 @@ func (s *UIService) StartSSHOutbound(request SSHOutboundRequest) (sshoutbound.St
 		return status, errors.New("SSH outbound is already running but has no healthy connections")
 	}
 	interval := time.Duration(request.HealthCheckIntervalMillis) * time.Millisecond
-	pool, err := sshoutbound.New(sshoutbound.Config{ID: request.ID, Host: request.Host, Port: request.Port, Username: request.Username, AuthMethod: request.AuthMethod, Password: request.Password, PrivateKey: request.PrivateKey, ConcurrentConnections: request.ConcurrentConnections, HealthCheckInterval: interval})
+	pool, err := sshoutbound.New(sshoutbound.Config{ID: request.ID, Host: request.Host, Port: request.Port, Username: request.Username, AuthMethod: request.AuthMethod, Password: request.Password, PrivateKey: request.PrivateKey, ConcurrentConnections: request.ConcurrentConnections, HealthCheckInterval: interval, Logger: s.logger})
 	if err != nil {
 		s.logger.Warn("SSH outbound configuration rejected", "outbound_id", request.ID, "error", err)
 		return sshoutbound.Status{}, err
@@ -584,6 +603,144 @@ func (s *UIService) SetHTTPInbound(config proxy.HTTPInboundConfig, enabled bool)
 		}
 	}
 	return status, nil
+}
+
+// SetTunInbound starts the Layer-3 packet router for a TUN inbound. Stream
+// outbounds are adapted through the TCP packet bridge; UDP and other protocols
+// require an outbound that implements packet.Outbound directly.
+func (s *UIService) SetTunInbound(request TunInboundRequest, enabled bool) error {
+	id := strings.TrimSpace(request.ID)
+	if id == "" {
+		return errors.New("TUN inbound ID is required")
+	}
+	s.tunMu.Lock()
+	defer s.tunMu.Unlock()
+	if !enabled {
+		if router := s.tunRouters[id]; router != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			err := router.Shutdown(ctx)
+			cancel()
+			delete(s.tunRouters, id)
+			if err != nil {
+				return fmt.Errorf("stop TUN packet router: %w", err)
+			}
+		}
+		s.logger.Info("TUN inbound stopped", "inbound_id", id)
+		return nil
+	}
+	if s.tunRouters[id] != nil {
+		return nil
+	}
+
+	fallbackID := strings.TrimSpace(request.OutboundID)
+	if fallbackID == "" || fallbackID == "default-route" {
+		fallbackID = direct.OutboundID
+	}
+	activeRules := make([]rules.Route, 0, len(request.RouteRules))
+	for _, candidate := range request.RouteRules {
+		if !candidate.Enabled || (candidate.InboundID != "" && candidate.InboundID != id) {
+			continue
+		}
+		activeRules = append(activeRules, candidate)
+	}
+	selector, err := rules.NewSelector(fallbackID, activeRules, nil)
+	if err != nil {
+		return fmt.Errorf("configure TUN routes: %w", err)
+	}
+	packetSelector := tunRouteSelector{inboundID: id, selector: selector}
+	outboundIDs := map[string]struct{}{fallbackID: {}}
+	for _, route := range activeRules {
+		outboundIDs[route.OutboundID] = struct{}{}
+	}
+	excludedEndpoints := append([]string(nil), request.ExcludedEndpoints...)
+	seenEndpoints := make(map[string]struct{}, len(excludedEndpoints))
+	for _, endpoint := range excludedEndpoints {
+		seenEndpoints[endpoint] = struct{}{}
+	}
+	for outboundID := range outboundIDs {
+		s.sshMu.Lock()
+		sshPool := s.sshPools[outboundID]
+		host := ""
+		if sshPool != nil {
+			host = sshPool.TransportHost()
+		}
+		s.sshMu.Unlock()
+		if host == "" {
+			continue
+		}
+		addresses, lookupErr := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
+		if lookupErr != nil {
+			s.logger.Warn("could not resolve SSH endpoint for TUN route-loop bypass; use the excluded endpoint field", "outbound_id", outboundID, "host", host, "error", lookupErr)
+			continue
+		}
+		for _, address := range addresses {
+			endpoint := address.String()
+			if _, exists := seenEndpoints[endpoint]; exists {
+				continue
+			}
+			seenEndpoints[endpoint] = struct{}{}
+			excludedEndpoints = append(excludedEndpoints, endpoint)
+		}
+	}
+	ids := make([]string, 0, len(outboundIDs))
+	for outboundID := range outboundIDs {
+		ids = append(ids, outboundID)
+	}
+	outbounds := make([]packet.Outbound, 0, len(ids))
+	for _, outboundID := range ids {
+		stream := routing.StreamOutbound(direct.New())
+		if outboundID != direct.OutboundID {
+			registered := s.runtime.ResolveOutbound(outboundID)
+			if registered == nil {
+				return fmt.Errorf("TUN route references outbound %q which is not connected", outboundID)
+			}
+			stream = borrowedStreamOutbound{outbound: registered}
+		}
+		bridge, bridgeErr := streambridge.New(streambridge.Config{ID: outboundID, MTU: request.MTU}, stream, s.logger)
+		if bridgeErr != nil {
+			return fmt.Errorf("configure packet bridge for outbound %q: %w", outboundID, bridgeErr)
+		}
+		outbounds = append(outbounds, bridge)
+	}
+	inbound, err := tunInbound.New(tunInbound.Config{ID: id, Name: request.InterfaceName, MTU: request.MTU, Addresses: request.Addresses, Routes: request.Routes, ExcludedEndpoints: excludedEndpoints}, s.logger)
+	if err != nil {
+		return fmt.Errorf("create TUN inbound: %w", err)
+	}
+	packetRouter, err := packet.NewRouter(packet.RouterConfig{Inbound: inbound, Outbounds: outbounds, Selector: packetSelector}, s.logger)
+	if err != nil {
+		_ = inbound.Close()
+		return fmt.Errorf("configure TUN packet router: %w", err)
+	}
+	if err = packetRouter.Start(context.Background()); err != nil {
+		return fmt.Errorf("start TUN packet router: %w", err)
+	}
+	s.tunRouters[id] = packetRouter
+	s.logger.Info("TUN packet router started", "inbound_id", id, "outbound_count", len(outbounds))
+	return nil
+}
+
+type tunRouteSelector struct {
+	inboundID string
+	selector  *rules.Selector
+}
+
+// borrowedStreamOutbound lets a packet bridge use a UI-managed outbound
+// without taking ownership of its startup or shutdown lifecycle.
+type borrowedStreamOutbound struct{ outbound routing.StreamOutbound }
+
+func (o borrowedStreamOutbound) ID() string                { return o.outbound.ID() }
+func (borrowedStreamOutbound) Start(context.Context) error { return nil }
+func (borrowedStreamOutbound) Close() error                { return nil }
+func (o borrowedStreamOutbound) Dial(ctx context.Context, request routing.DialRequest) (net.Conn, error) {
+	return o.outbound.Dial(ctx, request)
+}
+
+func (s tunRouteSelector) Select(ctx context.Context, metadata packet.Metadata) (string, error) {
+	decision, err := s.selector.Select(ctx, routing.RouteContext{
+		InboundID:   s.inboundID,
+		Destination: routing.Destination{Network: "tcp", Host: metadata.Destination.String()},
+	})
+	return decision.OutboundID, err
 }
 
 func (s *UIService) SetSystemProxy(config proxy.HTTPInboundConfig) (SystemProxyStatus, error) {
@@ -702,6 +859,16 @@ func (s *UIService) close() {
 		s.logger.Error("system proxy cleanup failed during shutdown", "error", err)
 	}
 	s.proxyMu.Unlock()
+	s.tunMu.Lock()
+	for id, router := range s.tunRouters {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		if err := router.Shutdown(ctx); err != nil {
+			s.logger.Warn("TUN packet router shutdown failed", "inbound_id", id, "error", err)
+		}
+		cancel()
+		delete(s.tunRouters, id)
+	}
+	s.tunMu.Unlock()
 	s.runtime.Close()
 	s.sshMu.Lock()
 	for id, pool := range s.sshPools {

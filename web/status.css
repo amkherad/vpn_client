@@ -7,3 +7,11 @@
 .button.danger:hover:not(:disabled) {
   background: #ad3035;
 }
+.home-section-divider{height:1px;margin:26px 0 0;border:0;background:var(--line)}
+.home-outbound-intro{margin-top:21px}
+.home-outbound-row{padding:11px 16px}
+.home-outbound-main{min-width:0;display:grid;grid-template-columns:minmax(120px,1fr) minmax(180px,auto);align-items:center;gap:14px}
+.home-outbound-main strong{overflow:hidden;color:var(--text);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+[data-theme="dark"] .home-section-divider{background:#344640}
+[data-theme="dark"] .home-outbound-row{background:#17211f;border-color:#2b3a36;box-shadow:0 5px 18px #0003}
+@media(max-width:760px){.home-outbound-main{grid-template-columns:1fr;gap:5px}.home-outbound-row{padding:11px}}

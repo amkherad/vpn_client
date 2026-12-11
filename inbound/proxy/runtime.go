@@ -140,6 +140,15 @@ func (m *InboundRuntime) RemoveOutbound(id string) {
 	m.mu.Unlock()
 }
 
+// ResolveOutbound returns the currently registered stream outbound. The
+// packet bridge uses this lookup to adapt packet flows without owning the
+// outbound's lifecycle.
+func (m *InboundRuntime) ResolveOutbound(id string) routing.StreamOutbound {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.outbounds[id]
+}
+
 type managedOutbound struct {
 	id      string
 	runtime *InboundRuntime
@@ -214,6 +223,7 @@ func (m *InboundRuntime) Traffic() []routing.ConnectionSnapshot {
 
 func (m *InboundRuntime) observeTraffic(item routing.ConnectionSnapshot) {
 	m.trafficMu.Lock()
+	_, alreadyRecorded := m.traffic[item.ID]
 	previous, existed := m.trafficActive[item.ID]
 	if item.UploadBytes >= previous.UploadBytes && existed {
 		delta := item.UploadBytes - previous.UploadBytes
@@ -251,7 +261,7 @@ func (m *InboundRuntime) observeTraffic(item routing.ConnectionSnapshot) {
 		m.trafficActive[item.ID] = item
 	}
 	m.traffic[item.ID] = item
-	if len(m.traffic) > m.trafficCapacity {
+	if !alreadyRecorded && len(m.traffic) > m.trafficCapacity {
 		var oldestID string
 		var oldest time.Time
 		for id, entry := range m.traffic {
@@ -343,7 +353,7 @@ func (m *InboundRuntime) Set(ctx context.Context, config HTTPInboundConfig, enab
 			}
 			addManagedOutbound(candidate.OutboundID)
 		}
-		routeSelector, err := rules.NewSelector(direct.OutboundID, compiledRoutes, nil)
+		routeSelector, err := rules.NewSelectorWithLogger(direct.OutboundID, compiledRoutes, nil, m.logger)
 		if err != nil {
 			m.logger.Error("HTTP proxy route configuration failed: "+err.Error(), "inbound_id", config.ID, "error", err)
 			return InboundRuntimeStatus{}, err

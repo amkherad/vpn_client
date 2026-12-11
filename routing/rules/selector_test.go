@@ -2,16 +2,20 @@ package rules
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 
 	"vpn_client/routing"
 )
 
-type resolverStub struct{ addresses []netip.Addr }
+type resolverStub struct {
+	addresses []netip.Addr
+	err       error
+}
 
 func (r resolverStub) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
-	return r.addresses, nil
+	return r.addresses, r.err
 }
 
 func TestSelectorUsesInboundDomainAndPriority(t *testing.T) {
@@ -88,10 +92,76 @@ func TestDomainNormalizationAndSubdomains(t *testing.T) {
 	}
 }
 
-func TestSelectorRejectsInvalidFilters(t *testing.T) {
-	for _, spec := range []FilterSpec{{Type: FilterDomain, Value: "https://example.com"}, {Type: FilterIPCIDR, Value: "999.0.0.1"}, {Type: "future", Value: "x"}} {
-		if _, err := NewSelector("direct", []Route{{OutboundID: "out", Enabled: true, Filters: []FilterSpec{spec}}}, nil); err == nil {
-			t.Errorf("expected invalid filter %q to fail", spec.Type)
+func TestWildcardDomainMatchesOnlySubdomains(t *testing.T) {
+	filter, err := (StandardCompiler{}).Compile(FilterSpec{Type: FilterDomain, Value: "*.google.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		host string
+		want bool
+	}{{"mail.google.com", true}, {"google.com", false}, {"evilgoogle.com", false}} {
+		got, err := filter.Match(context.Background(), routing.Destination{Host: test.host})
+		if err != nil || got != test.want {
+			t.Errorf("Match(%q) = %v, %v, want %v", test.host, got, err, test.want)
+		}
+	}
+}
+
+func TestIPv4WildcardMatchesPrefix(t *testing.T) {
+	filter, err := (StandardCompiler{}).Compile(FilterSpec{Type: FilterIPCIDR, Value: "192.168.*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		host string
+		want bool
+	}{{"192.168.1.2", true}, {"192.168.255.254", true}, {"192.169.1.2", false}} {
+		got, err := filter.Match(context.Background(), routing.Destination{Host: test.host})
+		if err != nil || got != test.want {
+			t.Errorf("Match(%q) = %v, %v, want %v", test.host, got, err, test.want)
+		}
+	}
+}
+
+func TestInvalidFiltersDoNotPreventSelectorCreation(t *testing.T) {
+	routes := []Route{
+		{ID: "bad", OutboundID: "bad-out", Priority: 10, Enabled: true, Filters: []FilterSpec{{Type: FilterDomain, Value: "*.bad.*.com"}}},
+		{ID: "valid", OutboundID: "valid-out", Priority: 5, Enabled: true, Filters: []FilterSpec{{Type: FilterDomain, Value: "example.com"}}},
+	}
+	selector, err := NewSelector("direct", routes, nil)
+	if err != nil {
+		t.Fatalf("invalid filter should not prevent selector creation: %v", err)
+	}
+	got, err := selector.Select(context.Background(), routing.RouteContext{Destination: routing.Destination{Host: "www.example.com"}})
+	if err != nil || got.OutboundID != "valid-out" {
+		t.Fatalf("Select() = %#v, %v, want valid-out", got, err)
+	}
+}
+
+func TestFilterMatchErrorSkipsFilterAndContinuesRouting(t *testing.T) {
+	selector, err := NewSelector("direct", []Route{
+		{ID: "resolve-failure", OutboundID: "bad", Priority: 10, Enabled: true, Filters: []FilterSpec{{Type: FilterIPCIDR, Value: "192.168.0.0/16"}}},
+		{ID: "domain", OutboundID: "good", Priority: 5, Enabled: true, Filters: []FilterSpec{{Type: FilterDomain, Value: "example.com"}}},
+	}, StandardCompiler{Resolver: resolverStub{err: errors.New("DNS unavailable")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := selector.Select(context.Background(), routing.RouteContext{Destination: routing.Destination{Host: "www.example.com"}})
+	if err != nil || got.OutboundID != "good" {
+		t.Fatalf("Select() = %#v, %v, want good", got, err)
+	}
+}
+
+func TestInvalidWildcardFormsAreRejectedByCompiler(t *testing.T) {
+	for _, spec := range []FilterSpec{
+		{Type: FilterDomain, Value: "google.*.com"},
+		{Type: FilterIPCIDR, Value: "192.*.1"},
+		{Type: FilterIPCIDR, Value: "256.168.*"},
+		{Type: FilterIPCIDR, Value: "*.168.1"},
+	} {
+		if _, err := (StandardCompiler{}).Compile(spec); err == nil {
+			t.Errorf("expected invalid filter %q to fail", spec.Value)
 		}
 	}
 }

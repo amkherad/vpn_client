@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ type Config struct {
 	HealthCheckInterval                                  time.Duration
 	ConnectTimeout                                       time.Duration
 	KnownHostsFile                                       string
+	Logger                                               *slog.Logger
 }
 
 type SlotStatus struct {
@@ -49,6 +51,7 @@ type Status struct {
 
 type Pool struct {
 	cfg             Config
+	logger          *slog.Logger
 	mu              sync.Mutex
 	slots           []*slot
 	ctx             context.Context
@@ -96,10 +99,28 @@ func New(config Config) (*Pool, error) {
 	if config.AuthMethod == "private_key" && config.PrivateKey == "" {
 		return nil, errors.New("SSH private key is required")
 	}
-	return &Pool{cfg: config, changed: make(chan struct{}, 1)}, nil
+	logger := config.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger = logger.With("component", "ssh_outbound", "outbound_id", config.ID)
+	logger.Debug("SSH outbound configured",
+		"server_host", config.Host,
+		"server_port", config.Port,
+		"auth_method", config.AuthMethod,
+		"desired_connections", config.ConcurrentConnections,
+		"health_check_interval", config.HealthCheckInterval,
+		"connect_timeout", config.ConnectTimeout,
+		"known_hosts_file_configured", config.KnownHostsFile != "")
+	return &Pool{cfg: config, logger: logger, changed: make(chan struct{}, 1)}, nil
 }
 
 func (p *Pool) ID() string { return p.cfg.ID }
+
+// TransportHost returns the configured SSH server host so packet inbound
+// setup can preserve a route around the tunnel endpoint before installing a
+// full-tunnel route.
+func (p *Pool) TransportHost() string { return p.cfg.Host }
 
 func (p *Pool) hostKeyCallback() (ssh.HostKeyCallback, error) {
 	path := p.cfg.KnownHostsFile
@@ -112,30 +133,46 @@ func (p *Pool) hostKeyCallback() (ssh.HostKeyCallback, error) {
 	}
 	callback, err := knownhosts.New(path)
 	if err != nil {
+		p.logger.Warn("failed to load SSH known hosts", "path", path, "error", err)
 		return nil, fmt.Errorf("load SSH known_hosts (%s): %w", path, err)
 	}
+	p.logger.Debug("loaded SSH known hosts", "path", path)
 	return callback, nil
 }
 
 func (p *Pool) auth() ([]ssh.AuthMethod, func(), error) {
 	if p.cfg.AuthMethod == "password" {
+		p.logger.Debug("prepared SSH password authentication")
 		return []ssh.AuthMethod{ssh.Password(p.cfg.Password)}, func() {}, nil
 	}
 	if p.cfg.AuthMethod == "agent" {
+		p.logger.Debug("connecting to SSH agent")
 		conn, err := dialAgent()
 		if err != nil {
+			p.logger.Warn("could not connect to SSH agent", "error", err)
 			return nil, nil, err
 		}
+		p.logger.Debug("connected to SSH agent")
 		client := agent.NewClient(conn)
 		return []ssh.AuthMethod{ssh.PublicKeysCallback(client.Signers)}, func() { _ = conn.Close() }, nil
 	}
 	if p.cfg.AuthMethod == "private_key_file" && strings.TrimSpace(p.cfg.PrivateKey) == "" {
-		return defaultPrivateKeyAuth()
+		p.logger.Debug("loading default SSH private keys", "directory", "~/.ssh")
+		methods, cleanup, err := defaultPrivateKeyAuth()
+		if err != nil {
+			p.logger.Warn("could not load default SSH private keys", "error", err)
+		} else {
+			p.logger.Debug("loaded default SSH private keys", "key_count", len(methods))
+		}
+		return methods, cleanup, err
 	}
+	p.logger.Debug("parsing configured SSH private key", "auth_method", p.cfg.AuthMethod)
 	signer, err := parsePrivateKey(p.cfg.PrivateKey)
 	if err != nil {
+		p.logger.Warn("could not parse configured SSH private key", "error", err)
 		return nil, nil, err
 	}
+	p.logger.Debug("parsed configured SSH private key", "key_type", signer.PublicKey().Type())
 	return []ssh.AuthMethod{ssh.PublicKeys(signer)}, func() {}, nil
 }
 
@@ -190,6 +227,9 @@ func defaultPrivateKeyAuth() ([]ssh.AuthMethod, func(), error) {
 }
 
 func (p *Pool) dialClient(ctx context.Context) (*slot, error) {
+	startedAt := time.Now()
+	addr := net.JoinHostPort(p.cfg.Host, fmt.Sprint(p.cfg.Port))
+	p.logger.Debug("starting SSH transport connection", "server", addr, "timeout", p.cfg.ConnectTimeout)
 	callback, err := p.hostKeyCallback()
 	if err != nil {
 		return nil, err
@@ -199,21 +239,26 @@ func (p *Pool) dialClient(ctx context.Context) (*slot, error) {
 		return nil, err
 	}
 	defer closeAgent()
-	addr := net.JoinHostPort(p.cfg.Host, fmt.Sprint(p.cfg.Port))
 	dialer := net.Dialer{Timeout: p.cfg.ConnectTimeout}
+	tcpStartedAt := time.Now()
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
+		p.logger.Warn("SSH TCP connection failed", "server", addr, "duration", time.Since(tcpStartedAt), "error", err)
 		return nil, fmt.Errorf("connect SSH server: %w", err)
 	}
+	p.logger.Debug("SSH TCP connection established", "server", addr, "duration", time.Since(tcpStartedAt))
 	_ = raw.SetDeadline(time.Now().Add(p.cfg.ConnectTimeout))
+	handshakeStartedAt := time.Now()
 	clientConn, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: p.cfg.Username, Auth: auth, HostKeyCallback: callback, Timeout: p.cfg.ConnectTimeout})
 	if err != nil {
 		_ = raw.Close()
+		p.logger.Warn("SSH handshake failed", "server", addr, "duration", time.Since(handshakeStartedAt), "total_duration", time.Since(startedAt), "error", err)
 		return nil, fmt.Errorf("SSH handshake: %w", err)
 	}
 	_ = raw.SetDeadline(time.Time{})
 	s := &slot{client: ssh.NewClient(clientConn, chans, reqs), dead: make(chan struct{})}
 	s.healthy.Store(true)
+	p.logger.Info("SSH transport connected", "server", addr, "duration", time.Since(startedAt))
 	return s, nil
 }
 
@@ -234,15 +279,21 @@ func (p *Pool) Start(ctx context.Context) error {
 	lifetime := p.ctx
 	p.started = true
 	p.mu.Unlock()
+	p.logger.Info("starting SSH outbound", "server_host", p.cfg.Host, "server_port", p.cfg.Port, "desired_connections", p.cfg.ConcurrentConnections)
 	stop := context.AfterFunc(ctx, p.cancel)
 	defer stop()
 	var firstErr error
 	for i := 0; i < p.cfg.ConcurrentConnections; i++ {
+		p.logger.Debug("establishing SSH pool connection", "slot", i+1, "desired_connections", p.cfg.ConcurrentConnections)
 		s, err := p.dialClient(ctx)
 		if err == nil {
 			p.add(s)
+			p.logger.Debug("SSH pool connection added", "slot", i+1, "connected", p.Status().Connected)
 		} else if firstErr == nil {
 			firstErr = err
+			p.logger.Warn("SSH pool connection attempt failed", "slot", i+1, "error", err)
+		} else {
+			p.logger.Warn("SSH pool connection attempt failed", "slot", i+1, "error", err)
 		}
 	}
 	if p.Status().Connected == 0 {
@@ -250,10 +301,15 @@ func (p *Pool) Start(ctx context.Context) error {
 		p.started = false
 		p.mu.Unlock()
 		p.cancel()
+		p.logger.Error("SSH outbound startup failed: no transport connections were established", "error", firstErr)
 		return fmt.Errorf("could not establish any SSH connection: %w", firstErr)
+	}
+	if connected := p.Status().Connected; connected < p.cfg.ConcurrentConnections {
+		p.logger.Warn("SSH outbound started with fewer connections than configured", "connected", connected, "desired_connections", p.cfg.ConcurrentConnections)
 	}
 	p.wg.Add(1)
 	go p.supervise(lifetime)
+	p.logger.Info("SSH outbound started", "connected", p.Status().Connected, "desired_connections", p.cfg.ConcurrentConnections)
 	return nil
 }
 
@@ -274,13 +330,16 @@ func (p *Pool) add(s *slot) {
 
 func (p *Pool) supervise(ctx context.Context) {
 	defer p.wg.Done()
+	p.logger.Debug("SSH health supervisor started", "interval", p.cfg.HealthCheckInterval)
 	ticker := time.NewTicker(p.cfg.HealthCheckInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			p.logger.Debug("SSH health supervisor stopped", "error", ctx.Err())
 			return
 		case <-ticker.C:
+			p.logger.Debug("SSH health check tick", "connected", p.Status().Connected, "desired_connections", p.cfg.ConcurrentConnections)
 			p.checkAndRefill(ctx)
 		}
 	}
@@ -290,6 +349,7 @@ func (p *Pool) checkAndRefill(ctx context.Context) {
 	p.mu.Lock()
 	slots := append([]*slot(nil), p.slots...)
 	p.mu.Unlock()
+	p.logger.Debug("checking SSH transport health", "pool_connections", len(slots))
 	type probeResult struct {
 		s   *slot
 		err error
@@ -302,7 +362,13 @@ func (p *Pool) checkAndRefill(ctx context.Context) {
 		}
 		pending[s] = struct{}{}
 		go func(s *slot) {
+			startedAt := time.Now()
 			_, _, err := s.client.SendRequest(keepaliveRequest, true, nil)
+			if err == nil {
+				p.logger.Debug("SSH transport health check succeeded", "duration", time.Since(startedAt), "active_channels", s.active.Load())
+			} else {
+				p.logger.Warn("SSH transport health check failed", "duration", time.Since(startedAt), "active_channels", s.active.Load(), "error", err)
+			}
 			results <- probeResult{s: s, err: err}
 		}(s)
 	}
@@ -322,6 +388,7 @@ func (p *Pool) checkAndRefill(ctx context.Context) {
 					p.markDead(result.s)
 				}
 			case <-timer.C:
+				p.logger.Warn("SSH transport health check timed out", "pending_connections", len(pending), "timeout", p.cfg.HealthCheckInterval)
 				for s := range pending {
 					p.markDead(s)
 				}
@@ -332,15 +399,19 @@ func (p *Pool) checkAndRefill(ctx context.Context) {
 		}
 	}
 	for p.Status().Connected < p.cfg.ConcurrentConnections {
+		p.logger.Debug("replenishing SSH connection pool", "connected", p.Status().Connected, "desired_connections", p.cfg.ConcurrentConnections)
 		s, err := p.dialClient(ctx)
 		if err != nil {
+			p.logger.Warn("SSH connection pool refill failed", "connected", p.Status().Connected, "desired_connections", p.cfg.ConcurrentConnections, "error", err)
 			return
 		}
 		p.add(s)
+		p.logger.Info("SSH connection pool refilled", "connected", p.Status().Connected, "desired_connections", p.cfg.ConcurrentConnections)
 	}
 }
 
 func (p *Pool) markDead(s *slot) {
+	active := s.active.Load()
 	s.closeOnce.Do(func() { s.healthy.Store(false); close(s.dead); _ = s.client.Close() })
 	p.mu.Lock()
 	for i, current := range p.slots {
@@ -350,6 +421,7 @@ func (p *Pool) markDead(s *slot) {
 		}
 	}
 	p.mu.Unlock()
+	p.logger.Warn("SSH transport marked unhealthy and removed from pool", "active_channels", active, "connected", p.Status().Connected, "desired_connections", p.cfg.ConcurrentConnections)
 }
 
 func (p *Pool) Dial(ctx context.Context, request routing.DialRequest) (net.Conn, error) {
@@ -360,6 +432,8 @@ func (p *Pool) Dial(ctx context.Context, request routing.DialRequest) (net.Conn,
 		return nil, errors.New("SSH outbound supports valid TCP destinations only")
 	}
 	addr := net.JoinHostPort(request.Destination.Host, fmt.Sprint(request.Destination.Port))
+	dialStartedAt := time.Now()
+	p.logger.Debug("opening SSH destination channel", "destination", addr, "network", request.Destination.Network)
 	// Keep the first healthy slot as the active transport. The remaining slots
 	// stay idle as standbys and are selected only after the active slot becomes
 	// unhealthy. A destination-specific channel-open error must not trigger a
@@ -379,8 +453,10 @@ func (p *Pool) Dial(ctx context.Context, request routing.DialRequest) (net.Conn,
 		}
 		p.mu.Unlock()
 		if active == nil {
+			p.logger.Warn("SSH destination dial has no healthy transport", "destination", addr, "pool_connections", p.Status().Connected)
 			break
 		}
+		p.logger.Debug("selected SSH transport for destination", "destination", addr, "active_channels", active.active.Load(), "healthy_connections", p.Status().Connected)
 		result := make(chan struct {
 			conn net.Conn
 			err  error
@@ -420,15 +496,19 @@ func (p *Pool) Dial(ctx context.Context, request routing.DialRequest) (net.Conn,
 				return nil, ctx.Err()
 			}
 			if r.err == nil {
+				p.logger.Debug("SSH destination channel opened", "destination", addr, "duration", time.Since(dialStartedAt), "active_channels", active.active.Load())
 				return &trackedConn{Conn: r.conn, release: func() { active.active.Add(-1) }}, nil
 			}
 			active.active.Add(-1)
 			if active.healthy.Load() {
+				p.logger.Warn("SSH destination channel open failed on healthy transport", "destination", addr, "duration", time.Since(dialStartedAt), "error", r.err)
 				return nil, fmt.Errorf("SSH transport %q failed to open %s: %w", p.cfg.ID, addr, r.err)
 			}
+			p.logger.Warn("SSH transport failed while opening destination; trying standby", "destination", addr, "error", r.err)
 			dialErrors = append(dialErrors, fmt.Errorf("SSH transport %q became unhealthy: %w", p.cfg.ID, r.err))
 		case <-active.dead:
 			active.active.Add(-1)
+			p.logger.Warn("selected SSH transport became unhealthy while opening destination", "destination", addr)
 			dialErrors = append(dialErrors, errors.New("SSH transport became unavailable while opening destination"))
 		case <-ctx.Done():
 			active.active.Add(-1)
@@ -436,8 +516,10 @@ func (p *Pool) Dial(ctx context.Context, request routing.DialRequest) (net.Conn,
 		}
 	}
 	if len(dialErrors) > 0 {
+		p.logger.Error("all SSH transports failed to open destination", "destination", addr, "duration", time.Since(dialStartedAt), "failure_count", len(dialErrors))
 		return nil, fmt.Errorf("all available SSH connections failed to open %s: %w", addr, errors.Join(dialErrors...))
 	}
+	p.logger.Warn("SSH destination dial has no healthy transport", "destination", addr)
 	return nil, errors.New("no healthy SSH connection is available")
 }
 
@@ -461,6 +543,7 @@ func (p *Pool) OpenTunnelChannel(ctx context.Context, unit int) (io.ReadWriteClo
 	}
 	p.mu.Unlock()
 	if len(candidates) == 0 {
+		p.logger.Warn("cannot open SSH packet tunnel: no healthy transport")
 		return nil, errors.New("no healthy SSH connection is available for packet tunnel")
 	}
 	channelData := make([]byte, 8)
@@ -474,6 +557,8 @@ func (p *Pool) OpenTunnelChannel(ctx context.Context, unit int) (io.ReadWriteClo
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		startedAt := time.Now()
+		p.logger.Debug("opening OpenSSH packet tunnel channel", "tunnel_unit", unit, "active_channels", candidate.active.Load())
 		result := make(chan struct {
 			channel ssh.Channel
 			err     error
@@ -500,8 +585,10 @@ func (p *Pool) OpenTunnelChannel(ctx context.Context, unit int) (io.ReadWriteClo
 					continue
 				}
 				candidate.active.Add(1)
+				p.logger.Info("OpenSSH packet tunnel channel opened", "tunnel_unit", unit, "duration", time.Since(startedAt))
 				return &trackedTunnel{ReadWriteCloser: opened.channel, release: func() { candidate.active.Add(-1) }}, nil
 			}
+			p.logger.Warn("failed to open OpenSSH packet tunnel channel", "tunnel_unit", unit, "duration", time.Since(startedAt), "error", opened.err)
 			failures = append(failures, fmt.Errorf("open tun@openssh.com on SSH transport %q: %w", p.cfg.ID, opened.err))
 		case <-candidate.dead:
 			failures = append(failures, errors.New("SSH transport became unhealthy while opening packet tunnel"))
@@ -538,6 +625,14 @@ type trackedConn struct {
 
 func (c *trackedConn) Close() error { err := c.Conn.Close(); c.once.Do(c.release); return err }
 
+func (c *trackedConn) CloseWrite() error {
+	closeWriter, ok := c.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.New("underlying SSH channel does not support half-close")
+	}
+	return closeWriter.CloseWrite()
+}
+
 func (p *Pool) Status() Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -558,6 +653,7 @@ func (p *Pool) Close() error {
 		p.mu.Unlock()
 		return nil
 	}
+	p.logger.Info("closing SSH outbound", "connected", len(p.slots))
 	p.closed = true
 	if p.cancel != nil {
 		p.cancel()
@@ -566,8 +662,10 @@ func (p *Pool) Close() error {
 	p.slots = nil
 	p.mu.Unlock()
 	for _, s := range slots {
+		p.logger.Debug("closing SSH transport", "active_channels", s.active.Load(), "healthy", s.healthy.Load())
 		s.closeOnce.Do(func() { s.healthy.Store(false); close(s.dead); _ = s.client.Close() })
 	}
 	p.wg.Wait()
+	p.logger.Info("SSH outbound closed")
 	return nil
 }
