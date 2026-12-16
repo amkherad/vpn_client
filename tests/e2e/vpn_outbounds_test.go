@@ -255,7 +255,7 @@ func startSSHPacketServer(t *testing.T, ctx context.Context, publicKey string) *
 	if err := os.WriteFile(knownHostsPath, []byte(knownHostsLine+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	containerExecOK(t, ctx, c, []string{"sh", "-c", "apk add --no-cache iproute2 socat && if grep -q '^PermitTunnel' /etc/ssh/sshd_config; then sed -i 's/^PermitTunnel.*/PermitTunnel point-to-point/' /etc/ssh/sshd_config; else echo 'PermitTunnel point-to-point' >> /etc/ssh/sshd_config; fi && pkill -HUP sshd && sleep 1 && sshd -T | grep -q '^permittunnel point-to-point$'"})
+	containerExecOK(t, ctx, c, []string{"sh", "-c", "apk add --no-cache iproute2 socat && if grep -q '^PermitTunnel' /etc/ssh/sshd_config; then sed -i 's/^PermitTunnel.*/PermitTunnel point-to-point/' /etc/ssh/sshd_config; else echo 'PermitTunnel point-to-point' >> /etc/ssh/sshd_config; fi && /usr/sbin/sshd -t && pkill -HUP sshd && sleep 1 && /usr/sbin/sshd -T | grep -q '^permittunnel point-to-point$'"})
 	return &sshTestServer{container: c, host: host, port: port, knownHosts: knownHostsPath}
 }
 
@@ -281,6 +281,9 @@ func parseWireGuardConfig(t *testing.T, text string) wireGuardProfile {
 			profile.address = strings.Split(value, ",")[0]
 		case "peer.publickey":
 			profile.publicKey = value
+		case "peer.presharedkey":
+			// LinuxServer may generate a preshared key, but the app accepts
+			// peers without one as well.
 		case "peer.endpoint":
 			profile.endpoint = value
 		}
@@ -592,10 +595,53 @@ func containerExecOK(t *testing.T, ctx context.Context, c testcontainers.Contain
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
+	output = decodeExecOutput(output)
 	if exit != 0 {
 		t.Fatalf("container command %q exited %d: %s", command, exit, output)
 	}
 	return string(output)
+}
+
+// Exec may return Docker's multiplexed stdout/stderr stream. Decode its
+// 8-byte frame headers before treating command output as configuration text.
+// If the reader is already demultiplexed, preserve it unchanged.
+func decodeExecOutput(output []byte) []byte {
+	var decoded bytes.Buffer
+	for offset := 0; offset < len(output); {
+		if len(output)-offset < 8 || (output[offset] != 1 && output[offset] != 2) ||
+			output[offset+1] != 0 || output[offset+2] != 0 || output[offset+3] != 0 {
+			return output
+		}
+		length := int(binary.BigEndian.Uint32(output[offset+4 : offset+8]))
+		offset += 8
+		if length < 0 || length > len(output)-offset {
+			return output
+		}
+		_, _ = decoded.Write(output[offset : offset+length])
+		offset += length
+	}
+	return decoded.Bytes()
+}
+
+func TestDecodeExecOutput(t *testing.T) {
+	stdout := []byte("[Interface]\nAddress = 10.13.13.2\n")
+	stderr := []byte("warning\n")
+	framed := func(stream byte, content []byte) []byte {
+		frame := make([]byte, 8+len(content))
+		frame[0] = stream
+		binary.BigEndian.PutUint32(frame[4:8], uint32(len(content)))
+		copy(frame[8:], content)
+		return frame
+	}
+	input := append(framed(1, stdout), framed(2, stderr)...)
+	want := append(append([]byte{}, stdout...), stderr...)
+	if got := decodeExecOutput(input); !bytes.Equal(got, want) {
+		t.Fatalf("decode framed exec output = %q, want %q", got, want)
+	}
+	plain := []byte("already decoded")
+	if got := decodeExecOutput(plain); !bytes.Equal(got, plain) {
+		t.Fatalf("decode plain exec output = %q, want %q", got, plain)
+	}
 }
 
 func containerOutput(t *testing.T, ctx context.Context, c testcontainers.Container, command []string) string {
