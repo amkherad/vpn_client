@@ -2,3 +2,4 @@
 /vpn_client.exe
 /vpn_client.exe~
 /.wails-template-inspect/
+/tmp_wireguard_bindings/
