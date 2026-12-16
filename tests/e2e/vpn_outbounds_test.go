@@ -377,7 +377,8 @@ func startOpenVPNServer(t *testing.T, ctx context.Context, hostPort int) openVPN
 	// name alone is no longer sufficient. Add localhost to the disposable
 	// server certificate because the generated client profile verifies it.
 	containerExecOK(t, ctx, c, []string{"ovpn_genconfig", "-u", "udp://0.0.0.0:1194"})
-	containerExecOK(t, ctx, c, []string{"sh", "-c", "EASYRSA_BATCH=1 EASYRSA_REQ_CN=localhost EASYRSA_AUTO_SAN=1 ovpn_initpki nopass"})
+	containerExecOK(t, ctx, c, []string{"sh", "-c", "EASYRSA_BATCH=1 EASYRSA_REQ_CN=localhost EASYRSA_SAN=DNS:localhost ovpn_initpki nopass"})
+	containerExecOK(t, ctx, c, []string{"sh", "-c", ". /etc/openvpn/ovpn_env.sh && openssl x509 -in \"$EASYRSA_PKI/issued/$OVPN_CN.crt\" -noout -ext subjectAltName | grep -F 'DNS:localhost'"})
 	containerExecOK(t, ctx, c, []string{"sh", "-c", "EASYRSA_BATCH=1 easyrsa build-client-full e2e nopass"})
 	containerExecOK(t, ctx, c, []string{"sh", "-c", "nohup ovpn_run >/tmp/ovpn.log 2>&1 </dev/null &"})
 	port, err := c.MappedPort(ctx, "1194/udp")
