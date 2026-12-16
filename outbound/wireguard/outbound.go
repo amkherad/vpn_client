@@ -150,6 +150,11 @@ func (o *Outbound) Start(ctx context.Context) error {
 	}
 	tunDevice := newMuxDevice(baseDevice)
 	wgLogger := &device.Logger{
+		// WireGuard calls both callbacks from worker goroutines. A nil callback
+		// is not safe in all upstream versions (some call Verbosef directly).
+		Verbosef: func(format string, args ...any) {
+			o.logger.Debug("WireGuard engine", "message", fmt.Sprintf(format, args...))
+		},
 		Errorf: func(format string, args ...any) {
 			o.logger.Error("WireGuard engine", "error", fmt.Sprintf(format, args...))
 		},
