@@ -227,6 +227,10 @@ func startSSHPacketServer(t *testing.T, ctx context.Context, publicKey string) *
 			"DOCKER_MODS": "ghcr.io/linuxserver-playground/mods:openssh-server-ssh-tunnel",
 		}),
 		testcontainers.WithHostConfigModifier(func(config *container.HostConfig) {
+			// sshd opens the TUN device for the authenticated channel. Run this
+			// disposable fixture with the same device privileges a real tunnel
+			// server needs, including NET_ADMIN for TUNSETIFF.
+			config.Privileged = true
 			config.CapAdd = append(config.CapAdd, "NET_ADMIN")
 			config.Devices = append(config.Devices, container.DeviceMapping{PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm"})
 		}),
@@ -255,7 +259,7 @@ func startSSHPacketServer(t *testing.T, ctx context.Context, publicKey string) *
 	if err := os.WriteFile(knownHostsPath, []byte(knownHostsLine+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	containerExecOK(t, ctx, c, []string{"sh", "-c", "apk add --no-cache iproute2 socat && if grep -q '^PermitTunnel' /etc/ssh/sshd_config; then sed -i 's/^PermitTunnel.*/PermitTunnel point-to-point/' /etc/ssh/sshd_config; else echo 'PermitTunnel point-to-point' >> /etc/ssh/sshd_config; fi && /usr/sbin/sshd -t && pkill -HUP sshd && sleep 1 && /usr/sbin/sshd -T | grep -q '^permittunnel point-to-point$'"})
+	containerExecOK(t, ctx, c, []string{"sh", "-c", "apk add --no-cache iproute2 socat openssh && if grep -q '^PermitTunnel' /etc/ssh/sshd_config; then sed -i 's/^PermitTunnel.*/PermitTunnel point-to-point/' /etc/ssh/sshd_config; else echo 'PermitTunnel point-to-point' >> /etc/ssh/sshd_config; fi && chmod 0666 /dev/net/tun && /usr/sbin/sshd -t && pkill -HUP sshd && sleep 1 && /usr/sbin/sshd -T -C user=vpn-e2e,host=localhost,addr=127.0.0.1 | grep -q '^permittunnel point-to-point$'"})
 	return &sshTestServer{container: c, host: host, port: port, knownHosts: knownHostsPath}
 }
 
@@ -278,7 +282,16 @@ func parseWireGuardConfig(t *testing.T, text string) wireGuardProfile {
 		case "interface.privatekey":
 			profile.privateKey = value
 		case "interface.address":
-			profile.address = strings.Split(value, ",")[0]
+			// The address is a CIDR prefix (usually /32); preserve it because
+			// the WireGuard outbound validates and configures prefixes.
+			profile.address = strings.TrimSpace(strings.Split(value, ",")[0])
+			if profile.address != "" && !strings.Contains(profile.address, "/") {
+				prefixLength := 128
+				if address, err := netip.ParseAddr(profile.address); err == nil && address.Is4() {
+					prefixLength = 32
+				}
+				profile.address += fmt.Sprintf("/%d", prefixLength)
+			}
 		case "peer.publickey":
 			profile.publicKey = value
 		case "peer.presharedkey":
@@ -292,6 +305,23 @@ func parseWireGuardConfig(t *testing.T, text string) wireGuardProfile {
 		t.Fatalf("WireGuard peer config missing required fields: %q", text)
 	}
 	return profile
+}
+
+func TestParseWireGuardConfigPreservesOrDefaultsAddressPrefix(t *testing.T) {
+	for _, test := range []struct {
+		name, address, want string
+	}{
+		{name: "generated host address", address: "10.13.13.2", want: "10.13.13.2/32"},
+		{name: "existing prefix", address: "10.13.13.2/24", want: "10.13.13.2/24"},
+		{name: "first of multiple addresses", address: "10.13.13.2/32, fd00::2/128", want: "10.13.13.2/32"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			profile := parseWireGuardConfig(t, "[Interface]\nPrivateKey = a\nAddress = "+test.address+"\n[Peer]\nPublicKey = b\n")
+			if profile.address != test.want {
+				t.Fatalf("address = %q, want %q", profile.address, test.want)
+			}
+		})
+	}
 }
 
 func startWireGuardOutbound(t *testing.T, ctx context.Context, profile wireGuardProfile) *wireguard.Outbound {
@@ -343,8 +373,11 @@ func startOpenVPNServer(t *testing.T, ctx context.Context, hostPort int) openVPN
 		t.Fatalf("start OpenVPN setup container: %v", err)
 	}
 	cleanupVPNContainer(t, c)
+	// Go requires a DNS SAN for TLS hostname verification; a legacy common
+	// name alone is no longer sufficient. Add localhost to the disposable
+	// server certificate because the generated client profile verifies it.
 	containerExecOK(t, ctx, c, []string{"ovpn_genconfig", "-u", "udp://0.0.0.0:1194"})
-	containerExecOK(t, ctx, c, []string{"sh", "-c", "EASYRSA_BATCH=1 EASYRSA_REQ_CN=e2e-vpn ovpn_initpki nopass"})
+	containerExecOK(t, ctx, c, []string{"sh", "-c", "EASYRSA_BATCH=1 EASYRSA_REQ_CN=localhost EASYRSA_AUTO_SAN=1 ovpn_initpki nopass"})
 	containerExecOK(t, ctx, c, []string{"sh", "-c", "EASYRSA_BATCH=1 easyrsa build-client-full e2e nopass"})
 	containerExecOK(t, ctx, c, []string{"sh", "-c", "nohup ovpn_run >/tmp/ovpn.log 2>&1 </dev/null &"})
 	port, err := c.MappedPort(ctx, "1194/udp")
@@ -381,7 +414,7 @@ func replaceOpenVPNRemote(profile, previousHost, host, port string) string {
 			if len(fields) > 3 {
 				transport = fields[3]
 			}
-			if fields[1] == previousHost || fields[1] == "127.0.0.1" {
+			if fields[1] == previousHost || fields[1] == "127.0.0.1" || fields[1] == "localhost" {
 				lines[i] = fmt.Sprintf("remote %s %s %s", host, port, transport)
 				break
 			}
