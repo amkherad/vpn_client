@@ -280,7 +280,7 @@ func startSSHPacketServer(t *testing.T, ctx context.Context, publicKey string) *
 	if err := os.WriteFile(knownHostsPath, []byte(knownHostsLine+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	containerExecOK(t, ctx, c, []string{"sh", "-c", "apk add --no-cache iproute2 socat openssh && if grep -q '^PermitTunnel' /etc/ssh/sshd_config; then sed -i 's/^PermitTunnel.*/PermitTunnel point-to-point/' /etc/ssh/sshd_config; else echo 'PermitTunnel point-to-point' >> /etc/ssh/sshd_config; fi && chmod 0666 /dev/net/tun && /usr/sbin/sshd -t && pkill -HUP sshd && sleep 1 && /usr/sbin/sshd -T -C user=vpn-e2e,host=localhost,addr=127.0.0.1 | grep -q '^permittunnel point-to-point$'"})
+	containerExecOK(t, ctx, c, []string{"sh", "-c", "apk add --no-cache iproute2 socat openssh && if grep -q '^PermitTunnel' /etc/ssh/sshd_config; then sed -i 's/^PermitTunnel.*/PermitTunnel point-to-point/' /etc/ssh/sshd_config; else echo 'PermitTunnel point-to-point' >> /etc/ssh/sshd_config; fi && chmod 0666 /dev/net/tun && ip tuntap add dev tun0 mode tun user vpn-e2e && /usr/sbin/sshd -t && pkill -HUP sshd && sleep 1 && /usr/sbin/sshd -T -C user=vpn-e2e,host=localhost,addr=127.0.0.1 | grep -q '^permittunnel point-to-point$'"})
 	return &sshTestServer{container: c, host: host, port: port, knownHosts: knownHostsPath}
 }
 
