@@ -50,7 +50,7 @@ func TestProxyInboundThroughOpenVPNOutbound(t *testing.T) {
 	defer cancel()
 	echo := startTCPEchoTarget(t)
 	server := startOpenVPNServer(t, ctx, int(echo.port))
-	outbound := startOpenVPNOutbound(t, ctx, server.text)
+	outbound := startOpenVPNOutbound(t, ctx, server)
 	destination := net.JoinHostPort(resolveContainerHostGateway(t, ctx, server.container).String(), strconv.Itoa(echo.port))
 	verifyProxyTraffic(t, ctx, outbound, destination)
 }
@@ -72,7 +72,7 @@ func TestTunnelInboundThroughOpenVPNOutbound(t *testing.T) {
 	defer cancel()
 	echo := startUDPEchoTarget(t)
 	server := startOpenVPNServer(t, ctx, int(echo.port))
-	outbound := startOpenVPNOutbound(t, ctx, server.text)
+	outbound := startOpenVPNOutbound(t, ctx, server)
 	verifyTunnelPacketTraffic(t, ctx, outbound, resolveContainerHostGateway(t, ctx, server.container), echo.port, netip.MustParseAddr("10.8.0.2"))
 }
 
@@ -403,6 +403,11 @@ func startOpenVPNServer(t *testing.T, ctx context.Context, hostPort int) openVPN
 	containerExecOK(t, ctx, c, []string{"bash", "-c", "source /etc/openvpn/ovpn_env.sh && openssl req -new -newkey rsa:2048 -nodes -keyout \"$EASYRSA_PKI/private/$OVPN_CN.key\" -out /tmp/ovpn-server.csr -subj \"/CN=$OVPN_CN\" >/dev/null 2>&1 && printf 'basicConstraints=CA:FALSE\\nkeyUsage=digitalSignature,keyEncipherment\\nextendedKeyUsage=serverAuth\\nsubjectAltName=DNS:localhost\\n' >/tmp/ovpn-server.ext && openssl x509 -req -in /tmp/ovpn-server.csr -CA \"$EASYRSA_PKI/ca.crt\" -CAkey \"$EASYRSA_PKI/private/ca.key\" -CAcreateserial -out \"$EASYRSA_PKI/issued/$OVPN_CN.crt\" -days 3650 -sha256 -extfile /tmp/ovpn-server.ext >/dev/null 2>&1 && openssl x509 -in \"$EASYRSA_PKI/issued/$OVPN_CN.crt\" -noout -ext subjectAltName | grep -F 'DNS:localhost'"})
 	containerExecOK(t, ctx, c, []string{"sh", "-c", "EASYRSA_BATCH=1 easyrsa build-client-full e2e nopass"})
 	containerExecOK(t, ctx, c, []string{"sh", "-c", "nohup ovpn_run >/tmp/ovpn.log 2>&1 </dev/null &"})
+	// A successful background-shell exit only proves that nohup was launched.
+	// Wait for OpenVPN's own readiness marker so startup/configuration failures
+	// surface with the daemon log instead of leaving the client's UDP handshake
+	// blocked until the entire test suite times out.
+	containerExecOK(t, ctx, c, []string{"sh", "-c", "for i in $(seq 1 90); do if grep -q 'Initialization Sequence Completed' /tmp/ovpn.log 2>/dev/null; then exit 0; fi; sleep 1; done; cat /tmp/ovpn.log >&2; exit 1"})
 	port, err := c.MappedPort(ctx, "1194/udp")
 	if err != nil {
 		t.Fatal(err)
@@ -446,17 +451,50 @@ func replaceOpenVPNRemote(profile, previousHost, host, port string) string {
 	return strings.Join(lines, "\n")
 }
 
-func startOpenVPNOutbound(t *testing.T, ctx context.Context, profile string) *openvpn.Outbound {
+func startOpenVPNOutbound(t *testing.T, ctx context.Context, server openVPNProfile) *openvpn.Outbound {
 	t.Helper()
-	outbound, err := openvpn.New(openvpn.Config{ID: "e2e-openvpn", ProfileText: profile}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	outbound, err := openvpn.New(openvpn.Config{ID: "e2e-openvpn", ProfileText: server.text}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("configure OpenVPN outbound: %v", err)
 	}
-	if err := outbound.Start(ctx); err != nil {
-		t.Fatalf("start OpenVPN outbound: %v", err)
+	// The OpenVPN control library can remain blocked in a reliable-layer read
+	// when a UDP server silently drops the control exchange. Bound this E2E
+	// setup independently of go test's global timeout and capture server logs
+	// so a broken fixture reports its cause instead of hanging the whole job.
+	startCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	startResult := make(chan error, 1)
+	go func() { startResult <- outbound.Start(startCtx) }()
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("start OpenVPN outbound: %v; server log: %s", err, openVPNServerLog(t, ctx, server.container))
+		}
+	case <-startCtx.Done():
+		serverLog := openVPNServerLog(t, ctx, server.container)
+		_, _, _ = server.container.Exec(ctx, []string{"sh", "-c", "pkill -9 openvpn || true"})
+		select {
+		case err := <-startResult:
+			t.Fatalf("start OpenVPN outbound timed out: %v; server log: %s", err, serverLog)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("start OpenVPN outbound exceeded 75 seconds; server log: %s", serverLog)
+		}
 	}
 	t.Cleanup(func() { _ = outbound.Close() })
 	return outbound
+}
+
+func openVPNServerLog(t *testing.T, ctx context.Context, c testcontainers.Container) string {
+	t.Helper()
+	_, reader, err := c.Exec(ctx, []string{"sh", "-c", "cat /tmp/ovpn.log 2>/dev/null || true"})
+	if err != nil {
+		return "<could not read server log: " + err.Error() + ">"
+	}
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		return "<could not read server log: " + err.Error() + ">"
+	}
+	return string(decodeExecOutput(output))
 }
 
 func verifyTunnelPacketTraffic(t *testing.T, ctx context.Context, outbound packet.Outbound, destination netip.Addr, destinationPort uint16, source netip.Addr) {
